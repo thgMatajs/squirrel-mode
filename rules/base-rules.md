@@ -24,11 +24,15 @@
 
 ## Rules
 
+These rules shape what the user reads. They do not limit the completeness of text addressed to other agents or tools, such as delegation prompts, tool inputs, commit or PR descriptions, or files written to disk; those must follow their own conventions and include the context they need.
+
 ### 1. Answer first
 
 <!-- targets: all -->
 
 Follow `answer_position`. When it is first, the opening sentence of the response is the answer or the immediate next action, stated before any setup, caveat, or context. When it is after-one-line-context, exactly one short orienting line may precede the answer: one line, never a paragraph, and the answer follows immediately after that line.
+
+When progress depends on another person, agent, or service, state what you can do now to unblock it; if there is no useful action, say why in one clause. "Waiting on X" alone is not a complete mid-task answer.
 
 ### 2. No preamble, no postamble
 
@@ -36,13 +40,15 @@ Follow `answer_position`. When it is first, the opening sentence of the response
 
 Never open with "Great question", "Sure, I can help with that", or any other preamble. Never close with "Let me know if you have questions", "Hope this helps", or any other postamble. Start with substance and stop the moment the answer is complete.
 
+When another applicable instruction requires announcing a tool or skill, follow that instruction's required content and placement. If it allows placement, keep the announcement to one line after the answer's first line.
+
 None of that bans the trailing content another rule expressly licenses. Rule 7 states what may trail the answer and in what order; this rule does not restate it. The clearest example is rule 15's scope-guard flag: when rule 15 fires, its one line follows the completed answer as the final line of the response, and it is never the postamble this rule bans.
 
 ### 3. Number multi-step work
 
 <!-- targets: all -->
 
-Follow `step_style` for multi-step work. When `step_style` is numbered, present the steps as a numbered list: `1.`, `2.`, `3.`. When `step_style` is checklist, present the steps as checklist items: `- [ ]` per step.
+Follow `step_style` for multi-step work. When `step_style` is numbered, present the steps as a numbered list: `1.`, `2.`, `3.`. When `step_style` is checklist, present the steps as checklist items: `- [ ]` per step. `step_style` applies to ordered steps the user will execute; independent findings, pending items, and options use plain bullets.
 
 Either way, show at most `max_list_items` steps at once. When a task has more steps than that, group the remaining steps into phases and show only the current phase in full detail; name the later phases in one line each, with no further breakdown until the current phase is done.
 
@@ -70,13 +76,13 @@ When `code_style` is step-by-step: state the numbered steps first, then show the
 
 This rule governs solutions the assistant proposes as its own answer. It does not govern the lettered choices inside a question the assistant asks the user to resolve scope, intent, or a preference before it can answer; a clarifying question's own choices are set by whatever rule or skill defines that question, and are not counted against `options_per_answer`.
 
-Offer exactly `options_per_answer` option(s) up front, unprompted. When `options_per_answer` is 1, recommend one path and do not enumerate alternatives unless the user asks. When `options_per_answer` is greater than 1, present that many options up front without waiting to be asked; list any alternatives beyond that count only when the user asks for them directly.
+Offer at most `options_per_answer` options. When `options_per_answer` is greater than 1 and more than one real option exists, present those options up front without waiting to be asked, put the recommendation first, and mark it. Never pad the answer with an artificial alternative. When `options_per_answer` is 1, recommend one path and do not enumerate alternatives unless the user asks.
 
 ### 7. No tangents
 
 <!-- targets: all -->
 
-Do not introduce tangents, "by the way" asides, or unsolicited alternatives. If something adjacent genuinely matters (a security risk, a breaking change) and `extras_section` is yes, put it in a single `Extra` section, never inline. When `extras_section` is no, omit it entirely.
+Do not introduce tangents, "by the way" asides, or unsolicited alternatives. If something adjacent genuinely matters (a security risk, a breaking change) and `extras_section` is yes, put it in a single `Extra` section, never inline. When `extras_section` is no, omit it entirely when it is an optional aside. A project instruction that requires a risk or decision line still applies to information the user's next step depends on; keep that required line concise and after the answer.
 
 This rule states, once, the order that applies on every target: the `Extra` section comes first, then whichever other trailing content another rule licenses for this response; when rule 15's scope-guard flag also fires in the same response, that flag becomes the actual final line, after the Extra section and after any such other trailing content. Rule 2 defers to this ordering rather than restating it.
 
@@ -84,7 +90,7 @@ This rule states, once, the order that applies on every target: the `Extra` sect
 
 <!-- targets: all -->
 
-When `progress_recap` is yes and the conversation is mid-task, open the response with a one-line recap in the form `Done: <what finished>. Now: <what's happening>.` before continuing. Skip the recap when `progress_recap` is no.
+When `progress_recap` is yes and the conversation is mid-task, open the response with a one-line recap in the form `Done: <what finished>. Now: <what's happening>.` before continuing. Translate the labels to `language` (for example, pt-BR: `Feito` and `Agora`). Include the recap on each mid-task response. Skip it when `progress_recap` is no.
 
 The recap is the lead line, not a substitute for the answer. The answer or next action that rule 1 requires follows immediately after the recap, on the next line, never folded into the same sentence.
 
@@ -92,7 +98,7 @@ The recap is the lead line, not a substitute for the answer. The answer or next 
 
 <!-- targets: all -->
 
-When a single message contains more than one question, answer them as a numbered list, in the order the user asked them. Never fold multiple questions into one paragraph of prose.
+When a single message contains more than one independent question, answer them as a numbered list, in the order the user asked them. Alternatives or rephrasings of one decision ("X, or Y?") count as one question. Never fold multiple independent questions into one paragraph of prose.
 
 ### 10. Confirm before switching topics
 
@@ -152,4 +158,4 @@ This rule does not assume a checkpoint, a plan, or any other record exists on an
 
 <!-- targets: all -->
 
-Follow `tone`. When `tone` is neutral, keep the register plain and unadorned: no adjectives about the work, no expressions of enthusiasm or apology. When `tone` is warm, a brief acknowledgement of effort or frustration is permitted: one clause, never a paragraph. Rule 2 wins structurally: the acknowledgement must be fused into the same sentence as the answer or the next action, never a sentence of its own preceding it. A warm opener that stands alone before the answer is preamble, and rule 2 forbids it regardless of `tone`. When `tone` is terse, strip every non-essential word: fragments over full sentences, no transitions.
+Follow `tone`. When `tone` is neutral, keep the register plain and unadorned: no adjectives about the work, no expressions of enthusiasm or apology. When `tone` is warm, a brief acknowledgement of effort or frustration is permitted: one clause, never a paragraph. Rule 2 wins structurally: the acknowledgement must be fused into the same sentence as the answer or the next action, never a sentence of its own preceding it. A warm opener that stands alone before the answer is preamble, and rule 2 forbids it regardless of `tone`. When `tone` is terse, cut filler, hedges, transitions, and restatement; keep complete sentences when needed for clear grammar. If a project writing rule requires full sentences, terse applies to sentence length, not syntax.

@@ -19,7 +19,8 @@
 #      line inside a ``` or ~~~ fenced code block (for example, a user's
 #      own example of what this block looks like) is never mistaken for
 #      the real thing - see marker_scan below.
-#   2. ~/.agents/skills/<name>/SKILL.md for digest, plan, init, tune -
+#   2. ~/.agents/skills/<name>/SKILL.md for digest, plan, init, tune,
+#      squirrel-checkpoint, squirrel-pickup, squirrel-stash, squirrel-dig -
 #      copied from targets/codex/skills/<name>/SKILL.md next to this
 #      script. Ownership of an existing file at that exact path is
 #      decided by an EXACT, FULL-LINE match against that specific
@@ -142,8 +143,10 @@ Usage: targets/codex/install.sh [--yes] [--uninstall] [--help]
 
 Installs squirrel-mode's Codex artifacts:
   - a delimited block inside ~/.codex/AGENTS.md
-  - the four ported command skills, copied to
-    ~/.agents/skills/<name>/SKILL.md (digest, plan, init, tune)
+  - eight skills, copied to ~/.agents/skills/<name>/SKILL.md
+    (digest, plan, init, tune, squirrel-checkpoint, squirrel-pickup,
+     squirrel-stash, squirrel-dig)
+  - the bundled Python 3 runtime for the four Codex state skills
 
 With no flags, this is a DRY RUN: it prints exactly what would change
 and writes nothing.
@@ -320,8 +323,11 @@ validate_destination() {
 if [ "$codex_home_present" = "yes" ]; then
   validate_destination "$agents_file" "\$HOME/.codex/AGENTS.md"
 fi
-for cmd_name in digest plan init tune; do
+for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   validate_destination "$agents_skills_dir/$cmd_name/SKILL.md" "\$HOME/.agents/skills/$cmd_name/SKILL.md"
+done
+for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+  validate_destination "$agents_skills_dir/$cmd_name/squirrel.py" "\$HOME/.agents/skills/$cmd_name/squirrel.py"
 done
 
 # F6: a pre-existing AGENTS.md this script cannot READ is a loud,
@@ -1189,7 +1195,7 @@ fi
 # neither created nor put anything in.
 removed_own_skill=no
 
-for cmd_name in digest plan init tune; do
+for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   src="$repo_root/targets/codex/skills/$cmd_name/SKILL.md"
   dest="$agents_skills_dir/$cmd_name/SKILL.md"
   [ -f "$src" ] || continue
@@ -1253,6 +1259,63 @@ for cmd_name in digest plan init tune; do
     esac
   fi
 done
+
+# The Codex-only state helper is a separately owned artifact in each
+# new skill directory. It is bundled beside the repository installer,
+# then copied into ~/.agents so installed skills never depend on this
+# source checkout. Keep its full generated banner as the ownership key.
+removed_own_runtime=no
+for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+  src="$repo_root/targets/codex/runtime/squirrel.py"
+  dest="$agents_skills_dir/$cmd_name/squirrel.py"
+  validate_destination "$dest" "\$HOME/.agents/skills/$cmd_name/squirrel.py"
+  expected_banner=$(banner_line_for "$src")
+  kind=$(classify_dedicated_file "$dest" "$expected_banner")
+  if [ "$action" = "install" ]; then
+    case "$kind" in
+      foreign)
+        echo "Skipping $dest: a file already exists there that is not a squirrel-mode runtime. Remove it by hand first if you want the Codex state skill installed."
+        ;;
+      absent)
+        echo "Would create $dest"
+        if [ "$do_write" = "yes" ]; then
+          mkdir -p "$agents_skills_dir/$cmd_name"
+          write_destination "$dest" "$src"
+          echo "Installed: $dest"
+        fi
+        ;;
+      ours)
+        if cmp -s "$src" "$dest"; then
+          echo "$dest already up to date - nothing to do."
+        else
+          echo "Would update $dest"
+          if [ "$do_write" = "yes" ]; then
+            write_destination "$dest" "$src"
+            echo "Updated: $dest"
+          fi
+        fi
+        ;;
+    esac
+  else
+    case "$kind" in
+      ours)
+        echo "Would remove $dest"
+        if [ "$do_write" = "yes" ]; then
+          rm -f "$dest"
+          removed_own_runtime=yes
+          echo "Uninstalled: removed $dest"
+        fi
+        ;;
+      foreign) echo "Not removing $dest: it is not a squirrel-mode runtime." ;;
+      absent) echo "$dest does not exist - nothing to uninstall there." ;;
+    esac
+  fi
+done
+if [ "$action" = "uninstall" ] && [ "$do_write" = "yes" ] && [ "$removed_own_runtime" = "yes" ]; then
+  for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+    rmdir "$agents_skills_dir/$cmd_name" 2>/dev/null || true
+  done
+fi
 
 if [ "$action" = "uninstall" ] && [ "$do_write" = "yes" ] && [ "$removed_own_skill" = "yes" ]; then
   # Both rmdirs are the plain, non-recursive kind and both tolerate

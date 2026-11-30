@@ -210,13 +210,14 @@ extract_frontmatter_line() {
 }
 
 # ==========================================================================
-# 1. build.sh generates exactly the four Codex skills, two Cursor
+# 1. build.sh generates four Codex skills and four more Codex-only
+#    manual state skills, two Cursor
 #    commands, and two Cursor Agent Skills. pickup/off/on are absent
 #    from BOTH targets, and init/tune are absent from Cursor
 #    specifically (only digest/plan port there, through either of
 #    Cursor's two mechanisms).
 # ==========================================================================
-for cmd_name in digest plan init tune; do
+for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   assert_file_exists "$repo_root/targets/codex/skills/$cmd_name/SKILL.md" "targets/codex/skills/$cmd_name/SKILL.md must exist"
 done
 for cmd_name in digest plan; do
@@ -226,8 +227,7 @@ for pair in $cursor_skill_pairs; do
   folder=${pair#*:}
   assert_file_exists "$repo_root/targets/cursor/skills/$folder/SKILL.md" "targets/cursor/skills/$folder/SKILL.md must exist (the user-level Cursor Agent Skill, installed once for every project)"
 done
-for cmd_name in pickup off on; do
-  assert_file_absent "$repo_root/targets/codex/skills/$cmd_name/SKILL.md" "targets/codex/skills/$cmd_name/SKILL.md must NOT exist ($cmd_name is not ported to Codex - see PLAN.md's parity table)"
+for cmd_name in off on; do
   assert_file_absent "$repo_root/targets/cursor/commands/$cmd_name.md" "targets/cursor/commands/$cmd_name.md must NOT exist ($cmd_name is not ported to Cursor)"
   assert_file_absent "$repo_root/targets/cursor/skills/squirrel-$cmd_name/SKILL.md" "targets/cursor/skills/squirrel-$cmd_name/SKILL.md must NOT exist ($cmd_name needs a lifecycle hook Cursor does not have)"
 done
@@ -237,7 +237,14 @@ for cmd_name in init tune; do
 done
 
 codex_skill_dir_count=$(find "$repo_root/targets/codex/skills" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
-assert_eq "4" "$codex_skill_dir_count" "targets/codex/skills/ must contain exactly 4 command directories"
+assert_eq "8" "$codex_skill_dir_count" "targets/codex/skills/ must contain exactly 8 command directories"
+
+for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+  content=$(read_file "$repo_root/targets/codex/skills/$cmd_name/SKILL.md")
+  assert_contains "$content" "Python 3.8" "$cmd_name must disclose the supported Python runtime"
+  assert_contains "$content" '"$HOME/.agents/skills/' "$cmd_name must call its installed runtime, not the source checkout"
+done
+assert_file_exists "$repo_root/targets/codex/runtime/squirrel.py" "Codex state runtime source must be bundled"
 
 cursor_command_count=$(find "$repo_root/targets/cursor/commands" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' ')
 assert_eq "2" "$cursor_command_count" "targets/cursor/commands/ must contain exactly 2 command files"
@@ -1294,11 +1301,18 @@ done
 make_codex_installer_scratch() {
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/squirrel-codex-installer-scratch.XXXXXX")
   mkdir -p "$scratch/targets/codex/skills/digest" "$scratch/targets/codex/skills/plan" \
-    "$scratch/targets/codex/skills/init" "$scratch/targets/codex/skills/tune"
+    "$scratch/targets/codex/skills/init" "$scratch/targets/codex/skills/tune" \
+    "$scratch/targets/codex/skills/squirrel-checkpoint" "$scratch/targets/codex/skills/squirrel-pickup" \
+    "$scratch/targets/codex/skills/squirrel-stash" "$scratch/targets/codex/skills/squirrel-dig" \
+    "$scratch/targets/codex/runtime"
   cp "$repo_root/targets/codex/AGENTS.md" "$scratch/targets/codex/AGENTS.md"
   for cmd_name in digest plan init tune; do
     cp "$repo_root/targets/codex/skills/$cmd_name/SKILL.md" "$scratch/targets/codex/skills/$cmd_name/SKILL.md"
   done
+  for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+    cp "$repo_root/targets/codex/skills/$cmd_name/SKILL.md" "$scratch/targets/codex/skills/$cmd_name/SKILL.md"
+  done
+  cp "$repo_root/targets/codex/runtime/squirrel.py" "$scratch/targets/codex/runtime/squirrel.py"
   cp "$codex_install" "$scratch/targets/codex/install.sh"
   chmod +x "$scratch/targets/codex/install.sh"
   printf '%s\n' "$scratch"

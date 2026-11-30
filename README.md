@@ -53,7 +53,7 @@ targets/codex/install.sh          # dry run - shows what would change
 targets/codex/install.sh --yes    # actually install
 ```
 
-Adds a delimited block to `~/.codex/AGENTS.md` and four skills under `~/.agents/skills/`. Dry-run
+Adds a delimited block to `~/.codex/AGENTS.md` and eight skills under `~/.agents/skills/`. Dry-run
 by default, POSIX `sh`, never touches a project repository. `targets/codex/install.sh --uninstall`
 reverses it, on the same dry-run-by-default terms. Full detail, and what Codex loses
 compared to Claude Code, in [docs/OTHER-TOOLS.md](./docs/OTHER-TOOLS.md).
@@ -93,7 +93,8 @@ to be copied into a project's own `.cursor/commands/` if you want them there too
 | `/squirrel:stash` | Records one durable memory — a correction, a decision, a bug and its fix — in your cross-project hoard. Costs one permission prompt: the memory write itself is auto-approved, but the `date` command that stamps it is a `Bash` call, and this plugin registers no hook that runs on one. |
 | `/squirrel:dig` | Searches that hoard and shows ranked titles, then fetches only the one you open; `--all` also searches superseded memories. Costs one permission prompt for the search and a second for that same `date` stamp when you open a memory — both `Bash` calls, for the same reason. |
 
-All ten exist on Claude Code. Codex gets `digest`, `plan`, `init`, and `tune`. Cursor gets
+All ten exist on Claude Code. Codex gets `digest`, `plan`, `init`, `tune`, plus the opt-in
+`squirrel-checkpoint`, `squirrel-pickup`, `squirrel-stash`, and `squirrel-dig` skills. Cursor gets
 `digest` and `plan` only — see the parity table below for why. On Cursor they are `/squirrel-digest`
 and `/squirrel-plan`: Cursor has no command namespace, so the prefix is part of the name.
 
@@ -111,14 +112,13 @@ type it.
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **4** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | no | no |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit skill | manual `stash` + `dig` skills |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
-The hoard's own files are plain markdown under `~/.squirrel/`, so any target can read them; what
-Codex and Cursor lack is the two commands, which is what this phase ships and only for Claude Code.
-Porting them is not a copy: both name the `Write` and `Read` tools explicitly because those are what
-Claude Code's auto-approval covers, and a Codex or Cursor variant has neither that tool nor that
-auto-approval, so those sentences have to be rewritten rather than carried across.
+The hoard's own files are plain markdown under `~/.squirrel/`. Codex's explicit skills search the
+global layer and only the current repository's project layer, then read selected entries. Codex
+checkpoint and hoard skills bundle a Python 3.8+ standard-library helper; they do not rely on this
+source checkout or claim automatic lifecycle hooks or tool auto-approval.
 
 Codex and Cursor have no lifecycle hooks, so neither gets automatic checkpoints, session-scoped
 off/on, or profile reinjection after a tune — a change elsewhere can leave their view stale until
