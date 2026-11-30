@@ -75,22 +75,41 @@ fi
 assert_eq "yes" "$nonempty" "git ls-files must discover at least one tracked .sh file to scan (vacuous-pass guard)"
 
 if [ "$sh_file_count" -gt 0 ]; then
-  # Run from repo_root: .shellcheckrc (source-path=SCRIPTDIR) lives there,
-  # and git ls-files already returned repo-root-relative paths, so this is
-  # the working directory that lets shellcheck resolve both correctly.
-  if shellcheck_output=$(cd "$repo_root" && shellcheck --shell=sh "$@" 2>&1); then
-    shellcheck_exit=0
-  else
-    shellcheck_exit=$?
-  fi
-  if [ "$shellcheck_exit" -ne 0 ]; then
-    # Surfaced verbatim so the developer sees exactly which file and which
-    # SC code failed, not just a bare non-zero exit status.
-    echo "---- shellcheck --shell=sh output ----" >&2
-    printf '%s\n' "$shellcheck_output" >&2
-    echo "---------------------------------------" >&2
-  fi
-  assert_eq "0" "$shellcheck_exit" "shellcheck --shell=sh must exit 0 across all $sh_file_count tracked .sh files"
+  # Run the same tracked-file set serially, one process per file. A single
+  # ShellCheck process over every script can retain all parsed ASTs at once
+  # and be killed by constrained Linux CI runners. Each invocation keeps
+  # the exact same shell dialect, repo-root cwd, and .shellcheckrc source
+  # context. Pass the shared assertion library as analysis context so
+  # ShellCheck can resolve scripts that source it. Failures report the file
+  # and exit status before continuing.
+  shellcheck_checked_count=0
+  shellcheck_failure_count=0
+  for f in "$@"; do
+    shellcheck_checked_count=$((shellcheck_checked_count + 1))
+    if [ "$f" = "tests/lib/assert.sh" ]; then
+      if shellcheck_output=$(cd "$repo_root" && shellcheck --shell=sh "$f" 2>&1); then
+        shellcheck_exit=0
+      else
+        shellcheck_exit=$?
+      fi
+    elif shellcheck_output=$(cd "$repo_root" && shellcheck --shell=sh "$f" tests/lib/assert.sh 2>&1); then
+      shellcheck_exit=0
+    else
+      shellcheck_exit=$?
+    fi
+    if [ "$shellcheck_exit" -ne 0 ]; then
+      shellcheck_failure_count=$((shellcheck_failure_count + 1))
+      echo "---- shellcheck --shell=sh failed: $f (exit $shellcheck_exit) ----" >&2
+      if [ -n "$shellcheck_output" ]; then
+        printf '%s\n' "$shellcheck_output" >&2
+      else
+        echo "(no diagnostic output)" >&2
+      fi
+      echo "---------------------------------------------------------------" >&2
+    fi
+  done
+  assert_eq "$sh_file_count" "$shellcheck_checked_count" "serial ShellCheck must attempt every tracked .sh file"
+  assert_eq "0" "$shellcheck_failure_count" "shellcheck --shell=sh must exit 0 for every one of the $sh_file_count tracked .sh files"
 fi
 
 # --- CDPATH hardening (A10, S7 review) --------------------------------
