@@ -1063,6 +1063,38 @@ trap on_hup HUP
 trap on_int INT
 trap on_term TERM
 
+# Pair preflight for each state skill and its executable helper. The pair
+# is one capability: an attacker-controlled helper beside an absent skill
+# must never become callable, and an owned half must not be replaced or
+# removed when its partner is foreign. Classify every pair before AGENTS.md
+# or any skill is mutated, then apply the same decision on install/uninstall.
+declare_pair_status() {
+  cmd_name=$1
+  skill_src="$repo_root/targets/codex/skills/$cmd_name/SKILL.md"
+  runtime_src="$repo_root/targets/codex/runtime/squirrel.py"
+  skill_dest="$agents_skills_dir/$cmd_name/SKILL.md"
+  runtime_dest="$agents_skills_dir/$cmd_name/squirrel.py"
+  skill_banner=$(banner_line_for "$skill_src")
+  runtime_banner=$(banner_line_for "$runtime_src")
+  skill_kind=$(classify_dedicated_file "$skill_dest" "$skill_banner")
+  runtime_kind=$(classify_dedicated_file "$runtime_dest" "$runtime_banner")
+  if [ "$skill_kind" = foreign ] || [ "$runtime_kind" = foreign ]; then
+    pair_value=foreign
+  else
+    pair_value=managed
+  fi
+  case "$cmd_name" in
+    squirrel-checkpoint) pair_checkpoint=$pair_value ;;
+    squirrel-pickup) pair_pickup=$pair_value ;;
+    squirrel-stash) pair_stash=$pair_value ;;
+    squirrel-dig) pair_dig=$pair_value ;;
+  esac
+}
+for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
+  declare_pair_status "$cmd_name"
+done
+
+
 # --- Concurrency lock: mkdir is atomic on POSIX filesystems (flock is
 # not portable to every target of this script), so two concurrent runs
 # racing to mkdir the same path can never both "win" - exactly one
@@ -1199,6 +1231,20 @@ for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirr
   src="$repo_root/targets/codex/skills/$cmd_name/SKILL.md"
   dest="$agents_skills_dir/$cmd_name/SKILL.md"
   [ -f "$src" ] || continue
+  case "$cmd_name" in
+    squirrel-checkpoint|squirrel-pickup|squirrel-stash|squirrel-dig)
+      case "$cmd_name" in
+        squirrel-checkpoint) pair_status=$pair_checkpoint ;;
+        squirrel-pickup) pair_status=$pair_pickup ;;
+        squirrel-stash) pair_status=$pair_stash ;;
+        squirrel-dig) pair_status=$pair_dig ;;
+      esac
+      if [ "$pair_status" = foreign ]; then
+        echo "Skipping $cmd_name skill/runtime pair: one member is foreign; both members are preserved."
+        continue
+      fi
+      ;;
+  esac
 
   # G1: re-validated here, immediately before this path's own
   # read/write work, as a narrow TOCTOU guard - the pre-flight pass
@@ -1268,6 +1314,16 @@ removed_own_runtime=no
 for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   src="$repo_root/targets/codex/runtime/squirrel.py"
   dest="$agents_skills_dir/$cmd_name/squirrel.py"
+  case "$cmd_name" in
+    squirrel-checkpoint) pair_status=$pair_checkpoint ;;
+    squirrel-pickup) pair_status=$pair_pickup ;;
+    squirrel-stash) pair_status=$pair_stash ;;
+    squirrel-dig) pair_status=$pair_dig ;;
+  esac
+  if [ "$pair_status" = foreign ]; then
+    echo "Skipping $cmd_name skill/runtime pair: one member is foreign; both members are preserved."
+    continue
+  fi
   validate_destination "$dest" "\$HOME/.agents/skills/$cmd_name/squirrel.py"
   expected_banner=$(banner_line_for "$src")
   kind=$(classify_dedicated_file "$dest" "$expected_banner")

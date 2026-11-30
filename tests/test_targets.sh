@@ -242,6 +242,7 @@ assert_eq "8" "$codex_skill_dir_count" "targets/codex/skills/ must contain exact
 for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   content=$(read_file "$repo_root/targets/codex/skills/$cmd_name/SKILL.md")
   assert_contains "$content" "Python 3.8" "$cmd_name must disclose the supported Python runtime"
+  # shellcheck disable=SC2016 # literal helper path required in the skill text; the shell expansion belongs to Codex when it runs the instruction.
   assert_contains "$content" '"$HOME/.agents/skills/' "$cmd_name must call its installed runtime, not the source checkout"
 done
 assert_file_exists "$repo_root/targets/codex/runtime/squirrel.py" "Codex state runtime source must be bundled"
@@ -2170,13 +2171,13 @@ plan_port_table=$(extract_port_table "$plan_doc")
 # rows), or "identical" below could be true because nothing parsed on either
 # side.
 other_tools_port_line_count=$(printf '%s\n' "$other_tools_port_table" | sed '/^$/d' | wc -l | awk '{print $1}')
-assert_eq "11" "$other_tools_port_line_count" "parsing docs/OTHER-TOOLS.md's port table must yield exactly 11 lines: header + separator + 9 command rows (vacuous-pass guard for scenario 33b)"
+assert_eq "12" "$other_tools_port_line_count" "parsing docs/OTHER-TOOLS.md's port table must yield exactly 12 lines: header + separator + 10 command rows (vacuous-pass guard for scenario 33b)"
 
 assert_eq "$other_tools_port_table" "$plan_port_table" "PLAN.md Section 3's port table must match docs/OTHER-TOOLS.md's, command for command and ✅/❌ for ✅/❌ (the Reason column is deliberately not compared)"
 
 other_tools_port_word=$(port_heading_word "$other_tools_doc")
 plan_port_word=$(port_heading_word "$plan_doc")
-assert_eq "six" "$other_tools_port_word" "docs/OTHER-TOOLS.md's port heading must name a number word this scenario can read - a heading that stopped matching would make the two comparisons below vacuous"
+assert_eq "three" "$other_tools_port_word" "docs/OTHER-TOOLS.md's port heading must name a number word this scenario can read - a heading that stopped matching would make the two comparisons below vacuous"
 assert_eq "$other_tools_port_word" "$plan_port_word" "PLAN.md's 'why the other <N> cannot' heading must name the same number as docs/OTHER-TOOLS.md's"
 
 other_tools_unported=$(port_unported_command_count "$other_tools_doc")
@@ -2192,7 +2193,7 @@ cleanup_dirs="$cleanup_dirs $port_mutant_dir"
 port_cell_mutant="$port_mutant_dir/PLAN-cell.md"
 # shellcheck disable=SC2016 # single-quoted deliberately: the backticks below are
 # literal characters in PLAN.md's own markdown table cell, not command substitution.
-sed 's/^| `stash` | ✅ | ❌ | ❌ |/| `stash` | ✅ | ✅ | ❌ |/' "$plan_doc" >"$port_cell_mutant"
+sed 's/^| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ |/| `stash` | ✅ | ❌ | ❌ |/' "$plan_doc" >"$port_cell_mutant"
 if cmp -s "$plan_doc" "$port_cell_mutant"; then port_cell_differs=no; else port_cell_differs=yes; fi
 assert_eq "yes" "$port_cell_differs" "FAILURE PROOF (scenario 33b), control: the cell mutation must genuinely change PLAN.md - if it does not, PLAN.md no longer carries the row this proof mutates and the proof below is passing for a reason nobody chose"
 if [ "$(extract_port_table "$port_cell_mutant")" = "$other_tools_port_table" ]; then
@@ -2207,7 +2208,7 @@ assert_eq "no" "$port_cell_mutant_matches" "FAILURE PROOF (scenario 33b): flippi
 #     nine rows - must be caught, both against docs/OTHER-TOOLS.md and
 #     against the table's own ❌/❌ count.
 port_word_mutant="$port_mutant_dir/PLAN-four.md"
-sed 's/why the other six cannot/why the other four cannot/' "$plan_doc" >"$port_word_mutant"
+sed 's/why the other three cannot/why the other four cannot/' "$plan_doc" >"$port_word_mutant"
 if cmp -s "$plan_doc" "$port_word_mutant"; then port_word_differs=no; else port_word_differs=yes; fi
 assert_eq "yes" "$port_word_differs" "FAILURE PROOF (scenario 33b), control: the heading mutation must genuinely change PLAN.md"
 assert_eq "four" "$(port_heading_word "$port_word_mutant")" "FAILURE PROOF (scenario 33b): the stale 'why the other four cannot' heading must be readable as such in the mutant"
@@ -2218,15 +2219,15 @@ else
 fi
 assert_eq "no" "$port_word_mutant_matches" "FAILURE PROOF (scenario 33b): PLAN.md's pre-fix 'four' heading must no longer agree with docs/OTHER-TOOLS.md's"
 
-# --- Failure proof (c): deleting the `dig` row from a scratch copy of ---
+# --- Failure proof (c): deleting the `rules` row from a scratch copy of ---
 #     docs/OTHER-TOOLS.md must break the derived count, proving the
 #     heading is pinned to the rows and not merely to the other file.
 port_row_mutant="$port_mutant_dir/OTHER-TOOLS-norow.md"
 # shellcheck disable=SC2016 # literal markdown, see above.
-sed '/^| `dig` | ✅ | ❌ | ❌ |/d' "$other_tools_doc" >"$port_row_mutant"
+sed '/^| `rules` | ✅ | ❌ | ❌ |/d' "$other_tools_doc" >"$port_row_mutant"
 if cmp -s "$other_tools_doc" "$port_row_mutant"; then port_row_differs=no; else port_row_differs=yes; fi
 assert_eq "yes" "$port_row_differs" "FAILURE PROOF (scenario 33b), control: the row deletion must genuinely change docs/OTHER-TOOLS.md"
-assert_eq "5" "$(port_unported_command_count "$port_row_mutant")" "FAILURE PROOF (scenario 33b): with the \`dig\` row deleted the derived count must fall to 5, so the 'six' in the heading no longer matches the table it describes"
+assert_eq "2" "$(port_unported_command_count "$port_row_mutant")" "FAILURE PROOF (scenario 33b): with the \`dig\` row deleted the derived count must fall to 5, so the 'six' in the heading no longer matches the table it describes"
 
 # --- The one factual class the free-form Reason column let through. See ---
 #     "NAMING WHAT THAT EXEMPTION LETS THROUGH" in this scenario's header
@@ -2306,7 +2307,7 @@ assert_eq "" "$(port_reason_false_cost_hits "$other_tools_doc")" "docs/OTHER-TOO
 port_reason_mutant="$port_mutant_dir/PLAN-zero-cost.md"
 awk 'BEGIN { FS = "|"; OFS = "|" }
   /^\| `stash` \| / {
-    print "| `stash` | ✅ | ❌ | ❌ | A stash costs ZERO permission prompts on Claude Code. |"
+    print "| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | A stash costs ZERO permission prompts on Claude Code. |"
     next
   }
   { print }
@@ -2327,7 +2328,7 @@ assert_eq "$other_tools_port_word" "$(port_heading_word "$port_reason_mutant")" 
 #     TRUE prose. One edit, no fact changed: docs/OTHER-TOOLS.md's stash
 #     row says the same two things in one sentence instead of two.
 port_reason_joined="$port_mutant_dir/OTHER-TOOLS-joined.md"
-sed 's/porting it is a rewrite rather than a copy\. It writes a memory/porting it is a rewrite rather than a copy - it writes a memory/' \
+sed 's/that step costs no permission prompt\. The command still costs one prompt/that step costs no permission prompt - the command still costs one prompt/' \
   "$other_tools_doc" >"$port_reason_joined"
 if cmp -s "$other_tools_doc" "$port_reason_joined"; then port_joined_differs=no; else port_joined_differs=yes; fi
 assert_eq "yes" "$port_joined_differs" "FAILURE PROOF (scenario 33b, false positive), control: joining the stash row's first two sentences must genuinely change docs/OTHER-TOOLS.md, or the two assertions below pass against the file that was already there"
@@ -2340,7 +2341,7 @@ assert_eq "" "$(port_reason_false_cost_hits "$port_reason_joined")" "FAILURE PRO
 port_reason_split="$port_mutant_dir/PLAN-zero-cost-split.md"
 awk 'BEGIN { FS = "|"; OFS = "|" }
   /^\| `stash` \| / {
-    print "| `stash` | ✅ | ❌ | ❌ | A stash is instant on Claude Code. It costs zero permission prompts. |"
+    print "| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | A stash is instant on Claude Code. It costs zero permission prompts. |"
     next
   }
   { print }
@@ -2357,7 +2358,7 @@ assert_eq "yes" "$port_split_new" "FAILURE PROOF (scenario 33b, two sentences), 
 port_reason_hedged="$port_mutant_dir/PLAN-zero-cost-hedged.md"
 awk 'BEGIN { FS = "|"; OFS = "|" }
   /^\| `stash` \| / {
-    print "| `stash` | ✅ | ❌ | ❌ | A stash costs zero permission prompts. Reading one back costs one. |"
+    print "| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | A stash costs zero permission prompts. Reading one back costs one. |"
     next
   }
   { print }

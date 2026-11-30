@@ -1,4 +1,5 @@
 ---
+name: squirrel-checkpoint
 description: "Explicitly create or update the current project's resume checkpoint with compare-and-swap protection."
 ---
 

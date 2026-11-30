@@ -1,4 +1,5 @@
 ---
+name: squirrel-dig
 description: "Search the global hoard and only the current project's own memories, then read selected entries."
 ---
 
@@ -8,9 +9,9 @@ description: "Search the global hoard and only the current project's own memorie
 
 Use the bundled helper at `"$HOME/.agents/skills/squirrel-dig/squirrel.py"`.
 
-1. Search with `search --scope both --cwd "$PWD" --query '<terms>' --limit N`. The limit is 1–10; default to 5. Results contain titles and short snippets only. Search does not traverse other project directories.
+1. Run `python3 "$HOME/.agents/skills/squirrel-dig/squirrel.py" search --scope both --cwd "$PWD" --query '<terms>' --limit N`. The limit is 1–10; default to 5. Use `--scope global`, `--scope project`, or `--scope both` to select exactly those layers. Results contain titles and short snippets only. Search does not traverse other project directories.
 2. If project identity cannot be resolved, search `global` only and report that no project layer was queried. Never substitute another project's slug.
-3. Show the bounded result list. Read only a memory the user selects, using `memory-read --scope global|project --cwd "$PWD" --id '<id>'`. Project scope uses the canonical repository-root legacy basename+cksum slug for compatibility with Claude-created memories.
-4. The helper increments uses and last_used only for an explicitly selected read. Do not auto-inject memories or mark search results as used. Use `--all` only when the user asks for superseded history.
+3. Show the bounded result list. Read only a memory the user selects with `python3 "$HOME/.agents/skills/squirrel-dig/squirrel.py" memory-read --scope global|project --cwd "$PWD" --id '<id>'`. Project scope uses the canonical repository-root legacy basename+cksum slug for compatibility with Claude-created memories.
+4. Reads are deliberately read-only; do not auto-inject memories. Use `--all` only when the user asks for superseded history.
 
-The helper accepts only regular, non-symlink, single-link files and safe memory IDs. It uses atomic updates and a per-layer lock. It does not claim Codex tool auto-approval. Requires Python 3.8 or newer, standard library only.
+The helper accepts only regular, non-symlink, single-link files and safe memory IDs. It uses atomic writes and a per-layer `flock` lock among Codex helper processes only; Claude Code and all other writers do not share it. Reads do not update usage metadata to avoid cross-writer lost updates. Supersession uses a durable journal: helper reads/searches/writes recover an interrupted transition before returning layer contents. The legacy project slug searches only the exact canonical-root basename+cksum directory already used by Claude. Historical subdirectory- or worktree-specific directories are not discovered or merged. Requires Python 3.8 or newer, the standard library, and `git` plus `cksum` on PATH.

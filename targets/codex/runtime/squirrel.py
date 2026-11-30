@@ -37,14 +37,21 @@ def project_identity(cwd: Path) -> tuple[str, str]:
     try:
         raw = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**os.environ, "LC_ALL": "C"},
         ).stdout.strip()
         common = Path(raw)
         if not common.is_absolute():
             common = root / common
         identity = str(canonical(common))
-    except (OSError, subprocess.CalledProcessError, StateError):
-        identity = str(root)
+    except OSError as exc:
+        fail(f"cannot run git to identify project: {exc}")
+    except subprocess.CalledProcessError as exc:
+        message = (exc.stderr or "").lower()
+        if "not a git repository" in message or "not a git work tree" in message:
+            identity = str(root)
+        else:
+            fail(f"git could not identify project ({exc.returncode}): {message.strip() or 'unknown error'}")
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     basename = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(identity).name).strip("-.") or "project"
     slug = f"{basename[:48]}-{digest}"
@@ -56,17 +63,27 @@ def legacy_hoard_slug(cwd: Path) -> str:
     root = canonical(cwd)
     try:
         raw = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-                             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True).stdout.strip()
+                             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
         common = Path(raw)
         if not common.is_absolute():
             common = root / common
         common = canonical(common)
         resolved = str(common.parent if common.name == ".git" else common)
-    except (OSError, subprocess.CalledProcessError, StateError):
-        resolved = str(root)
+    except OSError as exc:
+        fail(f"cannot run git to identify legacy hoard layer: {exc}")
+    except subprocess.CalledProcessError as exc:
+        message = (exc.stderr or "").lower()
+        if "not a git repository" in message or "not a git work tree" in message:
+            resolved = str(root)
+        else:
+            fail(f"git could not identify legacy hoard layer ({exc.returncode}): {message.strip() or 'unknown error'}")
     base = re.sub(r"[^A-Za-z0-9._-]", "-", Path(resolved).name) or "root"
-    checksum = subprocess.run(["cksum"], input=resolved.encode(), stdout=subprocess.PIPE, check=True).stdout
+    try:
+        checksum = subprocess.run(["cksum"], input=resolved.encode(), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        fail(f"cannot compute legacy Claude hoard slug with cksum: {exc}")
     crc = checksum.decode("ascii").split()[0]
     return f"{base}-{crc}"
 
@@ -81,10 +98,35 @@ def home() -> Path:
 def safe_dir(path: Path, create: bool = False) -> None:
     if path.is_symlink():
         fail(f"refusing symlink directory: {path}")
-    if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not path.is_dir():
-        fail(f"directory does not exist or is not a directory: {path}")
+    if create and not path.exists():
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    if path.is_symlink() or not path.is_dir():
+        fail(f"directory does not exist or is not a real directory: {path}")
+
+
+def safe_owned_tree(path: Path, create: bool = False) -> bool:
+    """Validate each squirrel-owned component, top-down, before touching children."""
+    home_path = home()
+    squirrel_root = home_path / ".squirrel"
+    try:
+        relative = path.relative_to(squirrel_root)
+    except ValueError:
+        fail(f"path is outside squirrel state: {path}")
+    safe_dir(squirrel_root, create=create)
+    current = squirrel_root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            fail(f"refusing symlink directory: {current}")
+        if not current.exists():
+            if not create:
+                return False
+            current.mkdir(mode=0o700)
+        safe_dir(current)
+    return True
 
 
 def safe_file(path: Path, missing_ok: bool = False) -> os.stat_result | None:
@@ -102,9 +144,7 @@ def safe_file(path: Path, missing_ok: bool = False) -> os.stat_result | None:
 
 
 def safe_tree_dir(path: Path, create: bool = False) -> None:
-    # Check each owned component before creating or reading beneath it.
-    for part in (path,):
-        safe_dir(part, create=create)
+    safe_owned_tree(path, create=create)
 
 
 def read_revision(path: Path) -> tuple[str, str | None, float | None]:
@@ -127,6 +167,29 @@ def atomic_replace(path: Path, data: bytes) -> None:
             os.fsync(stream.fileno())
         safe_file(path, missing_ok=True)
         os.replace(temp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def atomic_create(path: Path, data: bytes) -> None:
+    """Publish a new file without replacing a concurrent/external entry."""
+    fd, temp_name = tempfile.mkstemp(prefix=".squirrel-", dir=str(path.parent))
+    temp = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp, path)
         dir_fd = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(dir_fd)
@@ -168,8 +231,7 @@ def checkpoint_path(cwd: Path) -> tuple[Path, str]:
     identity, slug = project_identity(cwd)
     root = home() / ".squirrel"
     checkpoints = root / "checkpoints"
-    safe_dir(root, create=True)
-    safe_dir(checkpoints, create=True)
+    safe_owned_tree(checkpoints, create=True)
     return checkpoints / f"codex-{slug}.md", identity
 
 
@@ -202,8 +264,7 @@ def checkpoint_write(args) -> None:
 def hoard_root() -> Path:
     root = home() / ".squirrel"
     hoard = root / "hoard"
-    safe_dir(root, create=True)
-    safe_dir(hoard, create=True)
+    safe_owned_tree(hoard, create=True)
     return hoard
 
 
@@ -215,10 +276,23 @@ def project_layer(cwd: Path) -> tuple[str, Path]:
 
 
 def validate_title(title: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+        fail("title must not contain control characters or newlines")
     clean = re.sub(r"[^A-Za-z0-9]+", "-", title.lower()).strip("-")[:60].strip("-")
     if not clean:
         fail("title must contain at least one letter or digit")
     return clean
+
+
+def yaml_string(value: str, label: str) -> str:
+    # Keep the established Claude parser's plain scalar format. Refuse YAML
+    # syntax characters instead of quoting them, since the shared shell
+    # reader intentionally treats values as literal text.
+    if (any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+            or value != value.strip()
+            or any(ch in value for ch in ":#[]{}&*!|>'\"%`\\")):
+        fail(f"{label} contains characters unsafe for shared plain frontmatter; use simple single-line text")
+    return value
 
 
 def memory_write(args) -> None:
@@ -227,76 +301,169 @@ def memory_write(args) -> None:
         fail("memory body cannot be empty")
     if re.search(r"(?i)(api[_ -]?key|password|secret|token)\s*[:=]\s*\S+", text):
         fail("memory appears to contain a credential; remove it before saving")
+    title_slug = validate_title(args.title)
+    title_value = yaml_string(args.title, "title")
+    tags_value = yaml_string(args.tags, "tags")
+    source_value = yaml_string(args.source, "source")
+    source_date_value = yaml_string(args.source_date, "source date")
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     slug = None
     if args.scope == "global":
         layer = hoard_root() / "global"
     else:
         slug, layer = project_layer(Path(args.cwd))
-    safe_dir(layer.parent, create=True)
-    safe_dir(layer, create=True)
-    title_slug = validate_title(args.title)
+    safe_owned_tree(layer, create=True)
     filename = f"{now}-{title_slug}.md"
     path = layer / filename
     lock_path = layer / ".codex-write.lock"
     with locked(lock_path):
+        recover_supersession(layer)
         if path.exists() or path.is_symlink():
             fail(f"memory already exists: {path}")
-        body = (f"---\ntype: {args.type}\nimportance: {args.importance}\ntags: {args.tags}\n"
+        body = (f"---\ntype: {args.type}\nimportance: {args.importance}\ntags: {tags_value}\n"
                 f"created: {now}\nlast_used: {now}\nuses: 0\nstatus: active\n"
-                f"superseded_by:\ntitle: {args.title}\nsource: {args.source}\nsource_date: {args.source_date}\n---\n\n{text}\n")
-        atomic_replace(path, body.encode("utf-8"))
+                f"superseded_by:\ntitle: {title_value}\nsource: {source_value}\nsource_date: {source_date_value}\n---\n\n{text}\n")
+        old = None
+        revised = None
         if args.supersedes:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", args.supersedes) or args.supersedes in (".", ".."):
+                fail("invalid superseded memory id")
             old = layer / f"{args.supersedes}.md"
-            safe_file(old)
+            old_meta, _old_body = parse_memory(old)
+            old_original = old.read_bytes()
+            if old_meta.get("status", "active") != "active":
+                fail("superseded memory is not active")
             old_text = old.read_text(encoding="utf-8")
-            if not re.search(r"(?m)^status:\s*active\s*$", old_text):
-                fail("superseded memory is not active; new memory was saved but old one was not changed")
-            revised = re.sub(r"(?m)^status:\s*active\s*$", "status: superseded", old_text, count=1)
-            revised = re.sub(r"(?m)^superseded_by:\s*.*$", f"superseded_by: {path.stem}", revised, count=1)
-            atomic_replace(old, revised.encode("utf-8"))
+            revised = edit_frontmatter(old_text, {"status": "superseded", "superseded_by": path.stem})
+            # Persist a recoverable intent before changing either entry. Recovery
+            # finishes the transition under the same lock after interruption.
+            journal_path = layer / ".codex-supersession.json"
+            journal = {"new": path.name, "new_body": body, "old": old.name,
+                       "old_body": revised,
+                       "old_before_sha256": hashlib.sha256(old_original).hexdigest(),
+                       "new_before": "missing",
+                       "new_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
+            atomic_replace(journal_path, json.dumps(journal, ensure_ascii=False).encode("utf-8"))
+            complete_supersession(layer, journal)
+        else:
+            atomic_create(path, body.encode("utf-8"))
     print(json.dumps({"path": str(path), "id": path.stem, "scope": args.scope, "project": slug}))
+
+
+def parse_frontmatter(raw: str) -> tuple[dict[str, str], str, str]:
+    match = re.match(r"\A---\n(.*?)\n---\n?(.*)\Z", raw, re.S)
+    if not match:
+        fail("memory has invalid frontmatter")
+    lines = match.group(1).splitlines()
+    meta = {}
+    for line in lines:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            value = value.strip()
+            if value.startswith('"'):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    pass
+            meta[key.strip()] = value
+    return meta, match.group(2), match.group(1)
 
 
 def parse_memory(path: Path) -> tuple[dict[str, str], str]:
     safe_file(path)
     raw = path.read_text(encoding="utf-8")
-    match = re.match(r"\A---\n(.*?)\n---\n?(.*)\Z", raw, re.S)
-    if not match:
-        fail(f"memory has invalid frontmatter: {path}")
-    meta = {}
-    for line in match.group(1).splitlines():
-        if ":" in line:
-            key, value = line.split(":", 1)
-            meta[key.strip()] = value.strip()
-    return meta, match.group(2).strip()
+    meta, body, _frontmatter = parse_frontmatter(raw)
+    return meta, body.strip()
+
+
+def edit_frontmatter(raw: str, fields: dict[str, str]) -> str:
+    _meta, body, frontmatter = parse_frontmatter(raw)
+    lines = frontmatter.splitlines()
+    for key, value in fields.items():
+        encoded = yaml_string(value, key)
+        found = False
+        for index, line in enumerate(lines):
+            if re.match(rf"^{re.escape(key)}\s*:", line):
+                lines[index] = f"{key}: {encoded}"
+                found = True
+                break
+        if not found:
+            lines.append(f"{key}: {encoded}")
+    return "---\n" + "\n".join(lines) + "\n---\n" + body
+
+
+def complete_supersession(layer: Path, journal: dict[str, str]) -> None:
+    old = layer / journal["old"]
+    new = layer / journal["new"]
+    safe_file(old)
+    safe_file(new, missing_ok=True)
+    current_old = old.read_bytes()
+    desired_old = journal["old_body"].encode("utf-8")
+    before = journal["old_before_sha256"]
+    if hashlib.sha256(current_old).hexdigest() not in (before, hashlib.sha256(desired_old).hexdigest()):
+        fail(f"supersession recovery conflict at {old}; preserve the journal and resolve manually")
+    # Mark old inactive first; if interrupted, journal recovery completes the
+    # replacement before search/read exposes this layer again.
+    if current_old != desired_old:
+        atomic_replace(old, desired_old)
+    new_data = journal["new_body"].encode("utf-8")
+    if new.exists():
+        if hashlib.sha256(new.read_bytes()).hexdigest() != journal["new_sha256"]:
+            fail(f"supersession recovery conflict at {new}; preserve the journal and resolve manually")
+    else:
+        atomic_create(new, new_data)
+    journal_path = layer / ".codex-supersession.json"
+    safe_file(journal_path)
+    journal_path.unlink()
+
+
+def recover_supersession(layer: Path) -> None:
+    journal_path = layer / ".codex-supersession.json"
+    if not journal_path.exists() and not journal_path.is_symlink():
+        return
+    safe_file(journal_path)
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if set(journal) != {"new", "new_body", "old", "old_body", "old_before_sha256", "new_before", "new_sha256"}:
+            raise ValueError("unexpected journal fields")
+        if journal["new_before"] != "missing" or hashlib.sha256(journal["new_body"].encode("utf-8")).hexdigest() != journal["new_sha256"]:
+            raise ValueError("invalid journal body hash")
+        for item in (journal["new"], journal["old"]):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}\.md", item):
+                raise ValueError("invalid journal filename")
+        # Validate both before applying either side.
+        safe_file(layer / journal["old"])
+        safe_file(layer / journal["new"], missing_ok=True)
+        complete_supersession(layer, journal)
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        fail(f"supersession recovery required; preserve {journal_path} and resolve it manually: {exc}")
 
 
 def search(args) -> None:
     root = hoard_root()
-    layers = [("global", root / "global")]
+    layers = [] if args.scope == "project" else [("global", root / "global")]
     if args.scope in ("project", "both"):
         if not args.cwd:
             if args.scope == "project":
-                fail("project search needs --cwd; global scope was not searched as a substitute")
+                fail("project search needs --cwd")
         else:
             slug, path = project_layer(Path(args.cwd))
             layers.append((f"project:{slug}", path))
     terms = [x.lower() for x in re.findall(r"[\w-]+", args.query) if len(x) > 1]
     ranked = []
     for layer_name, folder in layers:
-        if folder.is_symlink():
-            fail(f"refusing symlink memory layer: {folder}")
-        if not folder.is_dir():
+        if not safe_owned_tree(folder):
             continue
-        for path in folder.glob("*.md"):
-            meta, body = parse_memory(path)
-            if meta.get("status", "active") != "active" and not args.all:
-                continue
-            haystack = " ".join((meta.get("title", ""), meta.get("tags", ""), body)).lower()
-            score = sum(haystack.count(term) for term in terms) if terms else 1
-            if score:
-                ranked.append((score, layer_name, path, meta, body))
+        with locked(folder / ".codex-write.lock"):
+            recover_supersession(folder)
+            for path in folder.glob("*.md"):
+                meta, body = parse_memory(path)
+                if meta.get("status", "active") != "active" and not args.all:
+                    continue
+                haystack = " ".join((meta.get("title", ""), meta.get("tags", ""), body)).lower()
+                score = sum(haystack.count(term) for term in terms) if terms else 1
+                if score:
+                    ranked.append((score, layer_name, path, meta, body))
     ranked.sort(key=lambda row: (-row[0], row[3].get("title", "").lower(), row[2].name))
     results = [{"id": row[2].stem, "scope": row[1], "score": row[0],
                 "type": row[3].get("type", "reference"), "title": row[3].get("title", ""),
@@ -306,30 +473,24 @@ def search(args) -> None:
 
 def memory_read(args) -> None:
     root = hoard_root()
+    # IDs are filename segments, never paths; dot and dot-dot are invalid.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", args.id) or args.id in (".", ".."):
+        fail("invalid memory id")
     if args.scope == "global":
-        path = root / "global" / f"{args.id}.md"
+        folder = root / "global"
     else:
         if not args.cwd:
             fail("project read needs --cwd")
         _slug, folder = project_layer(Path(args.cwd))
+    if not safe_owned_tree(folder):
+        fail(f"memory layer does not exist: {folder}")
+    with locked(folder / ".codex-write.lock"):
+        recover_supersession(folder)
         path = folder / f"{args.id}.md"
-    # IDs are filenames, not paths.
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,180}", args.id):
-        fail("invalid memory id")
-    lock_path = path.parent / ".codex-write.lock"
-    with locked(lock_path):
         meta, body = parse_memory(path)
-        try:
-            uses = int(meta.get("uses", "0"))
-        except ValueError:
-            uses = 0
-        updated = re.sub(r"(?m)^uses:\s*.*$", f"uses: {uses + 1}", path.read_text(encoding="utf-8"), count=1)
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        updated = re.sub(r"(?m)^last_used:\s*.*$", f"last_used: {stamp}", updated, count=1)
-        atomic_replace(path, updated.encode("utf-8"))
+    # Reading is deliberately read-only: Claude and external writers do not share this lock.
     print(json.dumps({"id": args.id, "title": meta.get("title", ""), "type": meta.get("type", "reference"),
                       "body": body, "path": str(path)}, ensure_ascii=False))
-
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)

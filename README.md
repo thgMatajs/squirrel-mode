@@ -112,13 +112,15 @@ type it.
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit skill | manual `stash` + `dig` skills |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
 The hoard's own files are plain markdown under `~/.squirrel/`. Codex's explicit skills search the
 global layer and only the current repository's project layer, then read selected entries. Codex
 checkpoint and hoard skills bundle a Python 3.8+ standard-library helper; they do not rely on this
-source checkout or claim automatic lifecycle hooks or tool auto-approval.
+source checkout or claim automatic lifecycle hooks or tool auto-approval. The helper also needs
+`git` and `cksum` on PATH (Git identity failures are reported; confirmed non-Git paths are supported).
+Codex's per-layer `flock` covers only Codex helper processes, and selected memory reads are read-only.
 
 Codex and Cursor have no lifecycle hooks, so neither gets automatic checkpoints, session-scoped
 off/on, or profile reinjection after a tune — a change elsewhere can leave their view stale until

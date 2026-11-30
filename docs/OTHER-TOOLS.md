@@ -13,7 +13,7 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
-## Which commands port, and why the other six cannot
+## Which commands port, and why the other three cannot
 
 | Command | Claude Code | Codex | Cursor | Reason |
 | :-- | :-- | :-- | :-- | :-- |
@@ -24,8 +24,8 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | `pickup` | ✅ | ✅ (`squirrel-pickup`) | ❌ | Codex uses a bundled Python helper and a canonical Git repository identity; manual invocation only, with no automatic hook. |
 | `checkpoint` | ✅ (automatic maintenance) | ✅ (`squirrel-checkpoint`, opt-in) | ❌ | Codex state is an explicit, machine-local Markdown file with compare-and-swap updates; it is not automatically refreshed. |
 | `off` / `on` | ✅ | ❌ | ❌ | The sentinel is claimed by a `UserPromptSubmit` hook. No hook, no claim, and nothing to turn off anyway: Codex users edit `AGENTS.md`, Cursor users flip `alwaysApply` or delete the `.mdc`. |
-| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | Codex uses the bundled Python helper, asks before saving a memory, and reuses the Markdown format without claiming Claude's hook permissions. |
-| `dig` | ✅ | ✅ (`squirrel-dig`) | ❌ | Codex lists bounded titles/snippets, then reads only a selected entry; project scope is isolated to the current canonical repository root. |
+| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | On Claude Code, the memory write itself is auto-approved by the hook, so that step costs no permission prompt. The command still costs one prompt for the `date` Bash call. Codex asks before saving and uses a bundled local helper; Claude Code's hook does not apply. |
+| `dig` | ✅ | ✅ (`squirrel-dig`) | ❌ | Codex lists bounded titles/snippets, then reads only a selected memory; project scope is isolated to the current canonical repository root. |
 | `rules` | ✅ | ❌ | ❌ | Pulls the base rules back into one conversation after Claude Code's forced output style has been turned off. Neither other target has an output style to turn off, so there is nothing for this to recover from: on Codex the rules are a block in `AGENTS.md`, on Cursor a `.mdc` rules file, and both are re-applied by restoring the file rather than by a command. |
 
 ## What each target loses, explicitly
@@ -48,8 +48,12 @@ feature set; this page states the practical consequences plainly, with no hedgin
   profile is found yet.
 - **Automatic hoard injection.** Codex does not inject memories into prompts. Explicit
   `squirrel-stash` and `squirrel-dig` skills can write and search the shared Markdown hoard, with
-  global and current-project layers kept separate. They require Python 3.8 or newer (standard
-  library only) and do not claim auto-approval.
+  global and current-project layers kept separate. They require Python 3.8 or newer, the standard
+  library, and `git` plus `cksum` on PATH; they do not claim auto-approval. Project lookup uses only
+  the canonical-root basename+cksum directory Claude already uses. Older subdirectory- or
+  worktree-specific hoard directories are not discovered or merged. Reads do not update usage
+  metadata. `flock` coordinates Codex helper processes only, not Claude Code or other writers; a
+  journal lets the next helper read/search/write recover an interrupted supersession.
 - **A hard block against starting calibration unprompted.** Claude Code's `disable-model-invocation:
   true` is a harness-level guarantee: the model cannot invoke `init` or `tune` on its own, full stop.
   Codex has no equivalent field. Each skill's description says, in prose, never to run unprompted —
@@ -146,7 +150,10 @@ This touches:
   fails, because installing a block that no later run could find again would wedge your `AGENTS.md`
   permanently.
 - `~/.agents/skills/<name>/SKILL.md` for `digest`, `plan`, `init`, and `tune` — one file per command,
-  copied in. If Codex has not been run on this machine yet, `~/.codex` does not exist, and the
+  copied in. It also installs `squirrel-checkpoint`, `squirrel-pickup`, `squirrel-stash`, and
+  `squirrel-dig`, each with its matching bundled `squirrel.py` helper. A foreign file in either
+  member of a state skill/helper pair causes the installer to preserve and skip the entire pair.
+ If Codex has not been run on this machine yet, `~/.codex` does not exist, and the
   installer reports exactly that and does nothing, without failing — run Codex once, then re-run the
   installer.
 - `~/.codex/.squirrel-install.lock` — a mutex directory, created immediately before any `AGENTS.md`

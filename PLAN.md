@@ -635,10 +635,10 @@ Then stop. No suggestions, no "shall we continue?" — the user decides.
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **4** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | no | no |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
-**Which commands port, and why the other six cannot.**
+**Which commands port, and why the other three cannot.**
 
 | Command | Claude Code | Codex | Cursor | Reason |
 | :-- | :-- | :-- | :-- | :-- |
@@ -646,10 +646,11 @@ Then stop. No suggestions, no "shall we continue?" — the user decides.
 | `plan` | ✅ | ✅ | ✅ | Same. |
 | `init` | ✅ | ✅ | ❌ | Writes `~/.squirrel/profile.md`. Codex can run shell commands; Cursor's commands are project-scoped, so a user-level install has nowhere to live. |
 | `tune` | ✅ | ✅ | ❌ | Same as `init`. |
-| `pickup` | ✅ | ❌ | ❌ | Needs the checkpoint path injected by a hook. Recomputing the slug is forbidden — that is the drift failure ADR-0003 and the S5 review both hit. |
+| `pickup` | ✅ | ✅ (`squirrel-pickup`) | ❌ | Codex reads an explicit machine-local checkpoint through a bundled Python helper; it has no automatic hook. |
+| `checkpoint` | ✅ (automatic maintenance) | ✅ (`squirrel-checkpoint`, opt-in) | ❌ | Codex writes explicit local checkpoint state with revision compare-and-swap; it is not automatically refreshed. |
 | `off` / `on` | ✅ | ❌ | ❌ | The sentinel is claimed by a `UserPromptSubmit` hook. No hook, no claim, and nothing to turn off anyway: Codex users edit `AGENTS.md`, Cursor users flip `alwaysApply` or delete the `.mdc`. |
-| `stash` | ✅ | ❌ | ❌ | Not built for either target in phase 1 of the hoard, and porting it is a rewrite rather than a copy. It writes a memory with Claude Code's `Write` tool, named explicitly because that is what the `PreToolUse` hook auto-approves. Neither other target has that tool name or that auto-approval, so every sentence resting on the mechanism has to be rewritten. The files themselves are plain markdown under `~/.squirrel/hoard/`, readable from anywhere. |
-| `dig` | ✅ | ❌ | ❌ | Same, plus one more reason: its rules for telling squirrel-mode's own injected lines from a profile that copies them are about lines a `SessionStart` hook puts in context, and neither other target has a lifecycle hook to put them there. It also names the `Read` tool for the same auto-approval reason `stash` names `Write`. |
+| `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | Claude Code writes with its `Write` tool, named explicitly because that is what the `PreToolUse` hook auto-approves. The write itself costs no permission prompt, but the command still costs one for its `date` Bash call. Codex asks before saving and uses a bundled local helper; Claude's approval hook does not apply. |
+| `dig` | ✅ | ✅ (`squirrel-dig`) | ❌ | Codex searches bounded titles/snippets and reads only a selected memory through its bundled helper. The legacy project lookup is limited to the current canonical-root basename+cksum directory. |
 | `rules` | ✅ | ❌ | ❌ | Pulls the base rules back into one conversation after the forced output style has been turned off. Neither other target has an output style to turn off, so there is nothing to recover from: the rules are a block in `AGENTS.md` or a `.mdc` file, restored by editing the file, not by a command. |
 
 One consequence worth stating plainly in `docs/OTHER-TOOLS.md`: because all three targets read the

@@ -15,10 +15,13 @@ runtime="$repo_root/targets/codex/runtime/squirrel.py"
 sh "$repo_root/targets/codex/install.sh" --yes >"$tmp/install.out"
 for skill in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   assert_file_exists "$home/.agents/skills/$skill/SKILL.md" "installer installs $skill"
+  assert_contains "$(cat "$home/.agents/skills/$skill/SKILL.md")" "name: $skill" "installed skill declares matching name"
+  assert_eq "$(cat "$runtime")" "$(cat "$home/.agents/skills/$skill/squirrel.py")" "installed runtime matches canonical source"
   assert_file_exists "$home/.agents/skills/$skill/squirrel.py" "installer bundles runtime in $skill"
   assert_contains "$(cat "$home/.agents/skills/$skill/squirrel.py")" "GENERATED FILE" "runtime has ownership banner"
 done
 assert_file_exists "$home/.agents/skills/digest/SKILL.md" "existing digest skill remains installed"
+assert_contains "$(cat "$home/.codex/AGENTS.md")" "These rules shape what the user reads. They do not limit the completeness of text addressed to other agents or tools" "installed Codex rules include response-scope paragraph"
 
 git init -q "$tmp/repo"
 git -C "$tmp/repo" config user.email tests@example.invalid
@@ -76,17 +79,25 @@ type: decision
 importance: 4
 tags: tests
 created: 20261130T000000Z
-last_used: 20261130T000000Z
-uses: 0
 status: active
 superseded_by:
 title: project test memory
 ---
 Current repository convention.
+status: active
+superseded_by: body literal
+uses: 777
+last_used: body literal
 EOF
 results=$(python3 "$runtime" search --scope both --cwd "$tmp/repo/subdir" --query test --limit 5)
 assert_contains "$results" "global test memory" "search includes existing global Claude memory"
 assert_contains "$results" "project test memory" "search includes legacy project memory from repository root"
+global_only=$(python3 "$runtime" search --scope global --cwd "$tmp/repo" --query test --limit 5)
+assert_contains "$global_only" "global test memory" "global scope searches global layer"
+assert_not_contains "$global_only" "project test memory" "global scope excludes project layer"
+project_only=$(python3 "$runtime" search --scope project --cwd "$tmp/repo" --query test --limit 5)
+assert_contains "$project_only" "project test memory" "project scope searches current project"
+assert_not_contains "$project_only" "global test memory" "project scope excludes global layer"
 git init -q "$tmp/other-repo"
 git -C "$tmp/other-repo" config user.email tests@example.invalid
 git -C "$tmp/other-repo" config user.name "Squirrel Tests"
@@ -97,7 +108,200 @@ other=$(python3 "$runtime" search --scope both --cwd "$tmp/other-repo" --query c
 assert_not_contains "$other" "project test memory" "project scope does not leak outside current identity"
 read_result=$(python3 "$runtime" memory-read --scope project --cwd "$tmp/repo/subdir" --id 20261130T000000Z-project-test)
 assert_contains "$read_result" "Current repository convention" "selected legacy Claude memory is readable"
-assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/20261130T000000Z-project-test.md")" "uses: 1" "selected read increments uses"
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/20261130T000000Z-project-test.md")" "uses: 777" "memory reads are read-only when usage fields are absent from frontmatter"
+
+# Unsafe supersession IDs are rejected before constructing a target path or writing a new record.
+printf 'outside sentinel\n' >"$tmp/outside.md"
+if printf 'replacement body\n' | python3 "$runtime" memory-write --scope global --title 'path traversal attempt' --type decision --source test --source-date 2026-11-30 --supersedes '../../outside' >"$tmp/traversal.out" 2>&1; then
+  traversal=unexpected-success
+else
+  traversal=$(cat "$tmp/traversal.out")
+fi
+assert_contains "$traversal" "invalid superseded memory id" "supersedes rejects traversal ids"
+assert_eq "outside sentinel" "$(cat "$tmp/outside.md" | tr -d '\n')" "traversal target remains unchanged"
+
+# New memories stay compatible with the existing Claude shell parser, including supersession status.
+old_id=20261130T000000Z-project-test
+printf 'A replacement fact.\n' | python3 "$runtime" memory-write --scope project --cwd "$tmp/repo" --title 'interop replacement' --type decision --importance 4 --tags 'interop safe' --source 'user correction' --source-date 2026-11-30 --supersedes "$old_id" >"$tmp/supersede.out"
+new_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/supersede.out")
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/$old_id.md")" "status: superseded" "supersession marks original inactive"
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/$old_id.md")" "superseded_by: $new_id" "supersession records plain compatible id"
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/$old_id.md")" "superseded_by: body literal" "frontmatter edit preserves metadata-looking body text"
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/$old_id.md")" "uses: 777" "frontmatter edit preserves body values when usage fields are missing"
+interop=$(HOME="$home" sh "$repo_root/scripts/hoard-search.sh" --slug "$legacy_slug" interop)
+assert_contains "$interop" "interop replacement" "Claude hoard search reads Codex-created metadata"
+assert_not_contains "$interop" "project test memory" "Claude hoard search excludes superseded record by default"
+
+# Supersession journal recovers an interruption after the old entry is deactivated.
+cat >"$home/.squirrel/hoard/projects/$legacy_slug/20261130T000002Z-crash-source.md" <<'EOF'
+---
+type: decision
+importance: 3
+tags: recovery
+created: 20261130T000002Z
+last_used: 20261130T000002Z
+uses: 0
+status: active
+superseded_by:
+title: crash source
+source: test
+source_date: 2026-11-30
+---
+Source for interrupted replacement.
+EOF
+PYTHONPATH="$repo_root/targets/codex/runtime" HOME="$home" python3 - "$runtime" "$legacy_slug" "20261130T000002Z-crash-source" "$tmp/repo" <<'PYFAIL'
+import importlib.util, io, pathlib, sys, types
+runtime, slug, old_id, repo = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("squirrel_runtime", runtime)
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+original_create = mod.atomic_create
+def fail_once(path, data):
+    if path.name.endswith("-crash-recovery.md"):
+        raise OSError("injected interruption")
+    return original_create(path, data)
+mod.atomic_create = fail_once
+args = types.SimpleNamespace(scope="project", cwd=repo,
+    title="crash recovery", type="decision", importance=3, tags="recovery",
+    source="test", source_date="2026-11-30", supersedes=old_id)
+mod.sys.stdin = io.StringIO("replacement is durable\n")
+try:
+    mod.memory_write(args)
+except OSError as exc:
+    assert "injected interruption" in str(exc)
+else:
+    raise AssertionError("failure injection did not interrupt supersession")
+finally:
+    mod.atomic_create = original_create
+PYFAIL
+# The injected helper used a temporary location argument, so recover by searching the actual project layer.
+recovered=$(python3 "$runtime" search --scope project --cwd "$tmp/repo" --query recovery --limit 5)
+assert_contains "$recovered" "crash recovery" "next helper search recovers interrupted supersession journal"
+assert_contains "$(cat "$home/.squirrel/hoard/projects/$legacy_slug/$old_id.md")" "status: superseded" "recovery leaves old version inactive"
+
+# Same-target concurrent supersessions serialize; only one replacement is created.
+cat >"$home/.squirrel/hoard/global/20261130T000001Z-race-source.md" <<'EOF'
+---
+type: decision
+importance: 3
+tags: race
+created: 20261130T000001Z
+last_used: 20261130T000001Z
+uses: 0
+status: active
+superseded_by:
+title: race source
+source: test
+source_date: 2026-11-30
+---
+Race source.
+EOF
+(printf 'first race outcome\n' | python3 "$runtime" memory-write --scope global --title 'race first' --type decision --source test --source-date 2026-11-30 --supersedes 20261130T000001Z-race-source >"$tmp/race1.out" 2>&1; echo $? >"$tmp/race1.status") &
+pid1=$!
+(printf 'second race outcome\n' | python3 "$runtime" memory-write --scope global --title 'race second' --type decision --source test --source-date 2026-11-30 --supersedes 20261130T000001Z-race-source >"$tmp/race2.out" 2>&1; echo $? >"$tmp/race2.status") &
+pid2=$!
+wait "$pid1" || true
+wait "$pid2" || true
+race_results=$(python3 "$runtime" search --scope global --query race --limit 10)
+race_active=$(printf '%s' "$race_results" | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin)["results"] if r["title"].startswith("race first") or r["title"].startswith("race second")))')
+assert_eq 1 "$race_active" "same-target concurrent supersessions produce one active replacement"
+
+# Parent symlink guards reject read, search, and write before following external data.
+check_symlink_layer() {
+  label=$1
+  scope=$2
+  for action in write search read; do
+    case "$action" in
+      write)
+        if printf 'body\n' | python3 "$runtime" memory-write --scope "$scope" --cwd "$tmp/repo" --title "blocked-$label" --type reference --source test --source-date 2026-11-30 >"$tmp/unsafe-op.out" 2>&1; then unsafe_result=unexpected-success; else unsafe_result=$(cat "$tmp/unsafe-op.out"); fi
+        ;;
+      search)
+        if python3 "$runtime" search --scope "$scope" --cwd "$tmp/repo" --query guard >"$tmp/unsafe-op.out" 2>&1; then unsafe_result=unexpected-success; else unsafe_result=$(cat "$tmp/unsafe-op.out"); fi
+        ;;
+      read)
+        if python3 "$runtime" memory-read --scope "$scope" --cwd "$tmp/repo" --id safe-id >"$tmp/unsafe-op.out" 2>&1; then unsafe_result=unexpected-success; else unsafe_result=$(cat "$tmp/unsafe-op.out"); fi
+        ;;
+    esac
+    assert_contains "$unsafe_result" "refusing symlink directory" "$label symlink blocks $action"
+  done
+}
+
+unsafe_home="$tmp/unsafe-global-home"
+external="$tmp/external-squirrel"
+mkdir -p "$unsafe_home" "$external"
+ln -s "$external" "$unsafe_home/.squirrel"
+export HOME="$unsafe_home"
+check_symlink_layer "squirrel root" global
+
+unsafe_home="$tmp/unsafe-projects-home"
+mkdir -p "$unsafe_home/.squirrel/hoard" "$tmp/external-projects"
+ln -s "$tmp/external-projects" "$unsafe_home/.squirrel/hoard/projects"
+export HOME="$unsafe_home"
+check_symlink_layer "projects parent" project
+
+unsafe_home="$tmp/unsafe-project-layer-home"
+project_slug=$(python3 - "$tmp/repo" <<'PYSLUG'
+import pathlib, subprocess, re, sys
+root=pathlib.Path(sys.argv[1]).resolve()
+raw=subprocess.run(['git','-C',str(root),'rev-parse','--git-common-dir'],check=True,text=True,stdout=subprocess.PIPE).stdout.strip()
+common=pathlib.Path(raw); common=common if common.is_absolute() else root/common
+resolved=common.resolve().parent if common.resolve().name == '.git' else common.resolve()
+print(re.sub(r'[^A-Za-z0-9._-]', '-', resolved.name)+'-'+subprocess.run(['cksum'],input=str(resolved).encode(),check=True,stdout=subprocess.PIPE).stdout.decode().split()[0])
+PYSLUG
+)
+mkdir -p "$unsafe_home/.squirrel/hoard/projects" "$tmp/external-project-layer"
+ln -s "$tmp/external-project-layer" "$unsafe_home/.squirrel/hoard/projects/$project_slug"
+export HOME="$unsafe_home"
+check_symlink_layer "project layer" project
+
+unsafe_home="$tmp/unsafe-global-layer-home"
+mkdir -p "$unsafe_home/.squirrel/hoard" "$tmp/external-global-layer"
+ln -s "$tmp/external-global-layer" "$unsafe_home/.squirrel/hoard/global"
+export HOME="$unsafe_home"
+check_symlink_layer "global layer" global
+export HOME="$home"
+
+# Newline metadata cannot create extra frontmatter keys.
+if printf 'body\n' | python3 "$runtime" memory-write --scope global --title 'valid newline title' --type reference --tags 'ok\nstatus: active' --source test --source-date 2026-11-30 >"$tmp/injection.out" 2>&1; then
+  injection=unexpected-success
+else
+  injection=$(cat "$tmp/injection.out")
+fi
+assert_contains "$injection" "unsafe for shared plain frontmatter" "metadata frontmatter injection is rejected"
+
+# Pair integrity: a foreign member preserves the entire Codex state-skill/helper pair.
+pairhome="$tmp/pair-home"
+mkdir -p "$pairhome/.codex" "$pairhome/.agents/skills/squirrel-stash"
+export HOME="$pairhome"
+printf 'foreign runtime\n' >"$pairhome/.agents/skills/squirrel-stash/squirrel.py"
+sh "$repo_root/targets/codex/install.sh" --yes >"$tmp/pair-install.out"
+assert_file_absent "$pairhome/.agents/skills/squirrel-stash/SKILL.md" "foreign runtime prevents pairing an absent skill"
+assert_eq 'foreign runtime' "$(cat "$pairhome/.agents/skills/squirrel-stash/squirrel.py")" "foreign runtime preserved"
+sh "$repo_root/targets/codex/install.sh" --uninstall --yes >"$tmp/pair-uninstall.out"
+assert_eq 'foreign runtime' "$(cat "$pairhome/.agents/skills/squirrel-stash/squirrel.py")" "uninstall preserves foreign runtime pair"
+
+pairhome2="$tmp/pair-home2"
+mkdir -p "$pairhome2/.codex" "$pairhome2/.agents/skills/squirrel-dig"
+export HOME="$pairhome2"
+printf 'foreign skill\n' >"$pairhome2/.agents/skills/squirrel-dig/SKILL.md"
+sh "$repo_root/targets/codex/install.sh" --yes >"$tmp/pair2-install.out"
+assert_file_absent "$pairhome2/.agents/skills/squirrel-dig/squirrel.py" "foreign skill prevents installing a helper"
+assert_eq 'foreign skill' "$(cat "$pairhome2/.agents/skills/squirrel-dig/SKILL.md")" "foreign skill preserved"
+sh "$repo_root/targets/codex/install.sh" --uninstall --yes >"$tmp/pair2-uninstall.out"
+assert_eq 'foreign skill' "$(cat "$pairhome2/.agents/skills/squirrel-dig/SKILL.md")" "uninstall preserves foreign skill pair"
+
+pairhome3="$tmp/pair-home3"
+mkdir -p "$pairhome3/.codex"
+export HOME="$pairhome3"
+sh "$repo_root/targets/codex/install.sh" --yes >"$tmp/pair3-first.out"
+cp "$pairhome3/.agents/skills/squirrel-pickup/SKILL.md" "$tmp/owned-pickup.md"
+printf 'foreign helper\n' >"$pairhome3/.agents/skills/squirrel-pickup/squirrel.py"
+sh "$repo_root/targets/codex/install.sh" --yes >"$tmp/pair3-upgrade.out"
+assert_eq "$(cat "$tmp/owned-pickup.md")" "$(cat "$pairhome3/.agents/skills/squirrel-pickup/SKILL.md")" "upgrade preserves owned half beside foreign helper"
+assert_eq 'foreign helper' "$(cat "$pairhome3/.agents/skills/squirrel-pickup/squirrel.py")" "upgrade preserves foreign helper"
+sh "$repo_root/targets/codex/install.sh" --uninstall --yes >"$tmp/pair3-uninstall.out"
+assert_file_exists "$pairhome3/.agents/skills/squirrel-pickup/SKILL.md" "uninstall preserves paired files when one member is foreign"
+assert_eq 'foreign helper' "$(cat "$pairhome3/.agents/skills/squirrel-pickup/squirrel.py")" "uninstall preserves foreign helper"
+export HOME="$home"
 
 mkdir -p "$home/.agents/skills/squirrel-dig"
 printf 'foreign\n' >"$home/.agents/skills/squirrel-dig/foreign.txt"

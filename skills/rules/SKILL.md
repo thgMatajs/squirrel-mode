@@ -34,6 +34,9 @@ The profile, when it exists, lives at ~/.squirrel/profile.md.
 
 ## Rules
 
+These rules shape what the user reads. They do not limit the completeness of text addressed to other agents or tools, such as delegation prompts, tool inputs, commit or PR descriptions, or files written to disk; those must follow their own conventions and include the context they need.
+
+
 ### 1. Answer first
 
 Follow `answer_position`. When it is first, the opening sentence of the response is the answer or the immediate next action, stated before any setup, caveat, or context. When it is after-one-line-context, exactly one short orienting line may precede the answer: one line, never a paragraph, and the answer follows immediately after that line.

@@ -1148,6 +1148,14 @@ strip_links_predicate() {
   sed -E 's/[[:space:]]-links([[:space:]]|$)/ /g'
 }
 
+# The literal squirrel-dig is an installed skill identifier in shell
+# lists and case arms, not an invocation of the network utility `dig`.
+# Normalize only that fixed artifact token before the command-name scan;
+# actual `dig <host>` invocations still reach the network denylist.
+strip_codex_dig_skill_id() {
+  sed 's/squirrel-dig/squirrel_dig/g'
+}
+
 network_hits=""
 shipped_scripts=$(git -C "$repo_root" ls-files 'scripts/*.sh')
 shipped_scripts="$shipped_scripts
@@ -1159,7 +1167,7 @@ IFS='
 for f in $shipped_scripts; do
   [ -n "$f" ] || continue
   [ -f "$repo_root/$f" ] || continue
-  code_only=$(grep -vE '^[[:space:]]*#' "$repo_root/$f" 2>/dev/null | strip_links_predicate || true)
+  code_only=$(grep -vE '^[[:space:]]*#' "$repo_root/$f" 2>/dev/null | strip_links_predicate | strip_codex_dig_skill_id || true)
   if printf '%s\n' "$code_only" | grep -qwE "$NETWORK_COMMAND_REGEX" 2>/dev/null; then
     network_hits="$network_hits $f"
   fi

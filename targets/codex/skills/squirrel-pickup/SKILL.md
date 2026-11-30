@@ -1,4 +1,5 @@
 ---
+name: squirrel-pickup
 description: "Resume a project from its explicit local checkpoint and report missing or stale state honestly."
 ---
 
@@ -16,4 +17,4 @@ Run only when explicitly invoked. Read state with `python3 "$HOME/.agents/skills
 
 Git roots, subdirectories, and linked worktrees resolve to the same machine-local checkpoint. Non-Git directories use their canonical path. There is no automatic hook, freshness guarantee, or chat-history reconstruction.
 
-Requires Python 3.8 or newer, standard library only.
+Requires Python 3.8 or newer, the standard library, and `git` on PATH for project identity (confirmed non-Git directories use their canonical path). `flock` coordinates only Codex helper writes; Claude Code and external writers do not share that lock.

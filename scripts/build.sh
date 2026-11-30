@@ -482,6 +482,20 @@ print_defaults_section() {
   '
 }
 
+# print_rules_scope: extracts the response-scope paragraph between the
+# Rules heading and the first numbered rule. The paragraph is shared
+# context, not part of rule 1, so print_rules_section intentionally does
+# not include it; generated targets must include it explicitly.
+print_rules_scope() {
+  awk '
+    /^## Rules$/ { capture = 1; next }
+    /^### [0-9]+\. / { capture = 0 }
+    capture && /^[[:space:]]*$/ { if (started) blank = 1; next }
+    capture && /^<!-- targets:/ { next }
+    capture { if (blank) print ""; print; started = 1; blank = 0 }
+  ' "$base_rules_file"
+}
+
 # print_rules_section <target>: prints every rule (heading + body,
 # original numbering preserved, rules that do not apply simply omitted)
 # whose targets marker is "all" or includes <target>.
@@ -1353,6 +1367,8 @@ BODY
   printf '\n'
   print_defaults_section
   printf '\n## Rules\n\n'
+  print_rules_scope
+  printf '\n\n'
   print_rules_section claude-code
   printf '\n'
 }
@@ -1379,6 +1395,8 @@ BODY
   printf '\n'
   print_defaults_section
   printf '\n## Rules\n\n'
+  print_rules_scope
+  printf '\n\n'
   print_rules_section claude-code
   printf '\n'
 }
@@ -1394,6 +1412,8 @@ BODY
   printf '\n'
   print_defaults_section
   printf '\n## Rules\n\n'
+  print_rules_scope
+  printf '\n\n'
   print_rules_section codex
   printf '\n'
 }
@@ -1416,6 +1436,8 @@ BODY
   printf '\n'
   print_defaults_section
   printf '\n## Rules\n\n'
+  print_rules_scope
+  printf '\n\n'
   print_rules_section cursor
   printf '\n'
 }

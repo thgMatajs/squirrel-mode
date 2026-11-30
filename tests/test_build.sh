@@ -380,6 +380,11 @@ assert_eq "16" "$(count_rule_headings "$skill_file")" "skills/rules/SKILL.md mus
 assert_eq "15" "$(count_rule_headings "$codex_file")" "targets/codex/AGENTS.md must contain exactly 15 rule headings"
 assert_eq "15" "$(count_rule_headings "$cursor_file")" "targets/cursor/squirrel-mode.mdc must contain exactly 15 rule headings"
 
+scope_paragraph='These rules shape what the user reads. They do not limit the completeness of text addressed to other agents or tools'
+for generated_rules in "$output_style_file" "$skill_file" "$codex_file" "$cursor_file"; do
+  assert_contains "$(cat "$generated_rules")" "$scope_paragraph" "$generated_rules must include the shared response-scope paragraph before rule headings"
+done
+
 # ==========================================================================
 # 7. Frontmatter validity: the output style's and the .mdc's frontmatter
 #    parse as YAML, description survives as a single string containing
