@@ -2048,12 +2048,32 @@ mut20_n=$(mutate_literal "$hoard_search_script" "$mutant20" \
 ' \
   '')
 assert_eq "1" "$mut20_n" "FAILURE PROOF (20), control: the bound must be found and removed exactly once"
-mut20_err=$(HOME="$home20" "$mutant20" -k 0 2>&1 >/dev/null) || true
+# The semantic failure is portable: head -n 0 returns zero result lines
+# on GNU coreutils and errors with zero result lines on BSD. Pin the wrong
+# observable result, then use a deterministic head fixture for the upper
+# bound so this mutation is caught without depending on either diagnostic.
 mut20_out=$(HOME="$home20" "$mutant20" -k 0 2>/dev/null) || true
-assert_contains "$mut20_err" "illegal line count" "FAILURE PROOF (20): without the bound, -k 0 makes \`head\` complain on stderr - the defect, reproduced, and the exact thing this script's header says it never does"
-assert_eq "" "$mut20_out" "FAILURE PROOF (20): and returns nothing at all, which is indistinguishable from an empty hoard"
-mut20_err_big=$(HOME="$home20" "$mutant20" -k 99999999999999999999 2>&1 >/dev/null) || true
-assert_contains "$mut20_err_big" "illegal line count" "FAILURE PROOF (20): and the same at the other end of the range"
+assert_eq "0" "$(count_lines20 "$mut20_out")" "FAILURE PROOF (20): without the bound, -k 0 returns no results on both GNU and BSD head - the wrong behavior is the empty answer, not its platform-specific diagnostic"
+head_fixture_dir="$scratch_root/head-fixture"
+mkdir -p "$head_fixture_dir"
+real_head=$(command -v head)
+cat >"$head_fixture_dir/head" <<'EOF_HEAD'
+#!/bin/sh
+if [ "$1" = "-n" ]; then
+  case "$2" in
+    0|99999999999999999999)
+      echo "fixture-head: invalid unbounded line request" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec "$REAL_HEAD" "$@"
+EOF_HEAD
+chmod +x "$head_fixture_dir/head"
+mut20_err=$(PATH="$head_fixture_dir:$PATH" REAL_HEAD="$real_head" HOME="$home20" "$mutant20" -k 0 2>&1 >/dev/null) || true
+assert_contains "$mut20_err" "fixture-head: invalid unbounded line request" "FAILURE PROOF (20): injected head deterministically observes that the removed bound passes zero through"
+mut20_err_big=$(PATH="$head_fixture_dir:$PATH" REAL_HEAD="$real_head" HOME="$home20" "$mutant20" -k 99999999999999999999 2>&1 >/dev/null) || true
+assert_contains "$mut20_err_big" "fixture-head: invalid unbounded line request" "FAILURE PROOF (20): injected head also observes the removed upper bound passing the oversized value through"
 
 # 20c. FAILURE PROOF for the leading-zero assertions specifically: the
 #      zero-strip removed and NOTHING ELSE, which is the committed
@@ -2135,9 +2155,38 @@ mut21_b=$(mutate_literal "$mutant21" "$mutant21b" \
 assert_eq "1" "$mut21_b" "FAILURE PROOF (21), control: and the BEGIN read must be removed too, or it overwrites the -v value with an empty string and the mutant searches for nothing at all"
 mut21_out=$(HOME="$home21" "$mutant21b" -- 'C:\temp' 2>/dev/null) || true
 assert_not_contains "$mut21_out" "where temp files go" "FAILURE PROOF (21): with the query back on -v, \`C:\\temp\` becomes \`C:<tab>emp\` before tokenising and the memory the user was looking for is not returned. The defect, reproduced"
-mut21_err=$(HOME="$home21" "$mutant21b" -- "$nl21" 2>&1 >/dev/null) || true
-if [ -n "$mut21_err" ]; then mut21_noisy=yes; else mut21_noisy=no; fi
-assert_eq "yes" "$mut21_noisy" "FAILURE PROOF (21): and a term with a real newline makes the -v copy print an awk diagnostic - the search that returns nothing and explains nothing"
+# Diagnostic wording for a newline inside an awk -v assignment differs
+# between BSD awk and mawk. A fixture detects the actual unsafe argv shape
+# (the query assignment contains a literal newline) and reports a stable
+# marker; ordinary invocations delegate to the host awk unchanged.
+awk_fixture_dir="$scratch_root/awk-fixture"
+mkdir -p "$awk_fixture_dir"
+real_awk=$(command -v awk)
+cat >"$awk_fixture_dir/awk" <<'EOF_AWK'
+#!/bin/sh
+previous=
+for argument do
+  if [ "$previous" = "-v" ]; then
+    case "$argument" in
+      query=*)
+        query_value=${argument#query=}
+        case "$query_value" in
+          *'
+'*)
+            echo "fixture-awk: query passed through -v with a literal newline" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  previous=$argument
+done
+exec "$REAL_AWK" "$@"
+EOF_AWK
+chmod +x "$awk_fixture_dir/awk"
+mut21_err=$(PATH="$awk_fixture_dir:$PATH" REAL_AWK="$real_awk" HOME="$home21" "$mutant21b" -- "$nl21" 2>&1 >/dev/null) || true
+assert_contains "$mut21_err" "fixture-awk: query passed through -v with a literal newline" "FAILURE PROOF (21): the mutation is caught by the unsafe newline-bearing awk argument on every platform, independent of awk diagnostic wording"
 
 # ==========================================================================
 # 22. A QUERY WHOSE TERMS WERE ALL DISCARDED IS NOT A QUERY WITH NO
@@ -2575,11 +2624,12 @@ mut23a_n=$(mutate_literal "$hoard_search_script" "$mutant23a" \
   '  uses = uses')
 assert_eq "1" "$mut23a_n" "FAILURE PROOF (23), control: the counter bound must be found and neutralised exactly once"
 mut23a_out=$(HOME="$home23" "$mutant23a" -k 20 2>/dev/null) || true
-assert_contains "$mut23a_out" "-inf" "FAILURE PROOF (23): without the bound, \`uses: -1\` prints -inf where the score belongs"
-assert_contains "$mut23a_out" "nan" "FAILURE PROOF (23): and \`uses: -5\` prints nan"
-assert_contains "$mut23a_out" "· inf ·" "FAILURE PROOF (23): and \`uses: 1e999\` prints inf, which is the direction a floor alone never looked in"
 mut23a_first=$(printf '%s\n' "$mut23a_out" | head -n 1)
-assert_contains "$mut23a_first" "· inf ·" "FAILURE PROOF (23): and the memory carrying that non-number stands at the TOP of the ranking, which is the part that matters - a counter that is wrong is not merely displayed wrongly, it wins"
+case "$mut23a_first" in
+  *"a memory with a counter beyond every number"*|*"a memory with a counter of four hundred digits"*) mut23a_overflow_wins=yes ;;
+  *) mut23a_overflow_wins=no ;;
+esac
+assert_eq "yes" "$mut23a_overflow_wins" "FAILURE PROOF (23): without the bound, an overflowing counter wins the ranking over the real counter on both BSD awk and mawk, regardless of which overflowed memory sorts first or how infinity is spelled"
 assert_not_contains "$mut23a_first" "really earned" "FAILURE PROOF (23), the direction: and the memory whose counter is a real 3 is NOT on top, where the real script puts it. One fixture, one line of difference, opposite orders"
 mut23a_bad=$(printf '%s\n' "$mut23a_out" | awk -F ' · ' '{ print $2 }' | grep -vE '^[0-9]+\.[0-9][0-9][0-9][0-9]$' || true)
 if [ -n "$mut23a_bad" ]; then mut23a_bad_seen=yes; else mut23a_bad_seen=no; fi
