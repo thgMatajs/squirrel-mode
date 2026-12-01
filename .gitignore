@@ -4,6 +4,10 @@
 .claude/settings.local.json
 .DS_Store
 
+# Python caches are interpreter-specific build artifacts, never source.
+__pycache__/
+*.py[cod]
+
 # scripts/build.sh writes .<name>.tmp.<pid> beside each artifact and moves it into
 # place. Its trap removes them, but SIGKILL, an OOM kill, or a power loss cannot be
 # trapped, and a leftover would otherwise be swept into a commit by `git add -A`.

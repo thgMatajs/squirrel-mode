@@ -149,7 +149,7 @@ source_date: 2026-11-30
 ---
 Source for interrupted replacement.
 EOF
-PYTHONPATH="$repo_root/targets/codex/runtime" HOME="$home" python3 - "$runtime" "$legacy_slug" "20261130T000002Z-crash-source" "$tmp/repo" <<'PYFAIL'
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo_root/targets/codex/runtime" HOME="$home" python3 - "$runtime" "$legacy_slug" "20261130T000002Z-crash-source" "$tmp/repo" <<'PYFAIL'
 import importlib.util, io, pathlib, sys, types
 runtime, slug, old_id, repo = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("squirrel_runtime", runtime)

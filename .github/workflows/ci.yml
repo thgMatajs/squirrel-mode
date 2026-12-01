@@ -53,4 +53,5 @@ jobs:
         run: |
           sh scripts/build.sh
           git diff --exit-code
+          git status --porcelain
           test -z "$(git status --porcelain)"
