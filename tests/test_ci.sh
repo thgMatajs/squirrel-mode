@@ -728,6 +728,20 @@ assert_eq "yes" "$install_has_runblock" "the 'Install jq and shellcheck' step mu
 install_text=$(ci_step_run_text "$real_parsed" "$install_idx")
 assert_contains "$install_text" "apt-get install -y jq shellcheck" "the 'Install jq and shellcheck' step's own run: block must contain the apt-get install command.$CANONICAL_SHAPE_NOTE"
 
+assert_contains "$install_text" "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz" "CI must pin the official ShellCheck bundle instead of relying on a different distribution version"
+# shellcheck disable=SC2016 # The workflow's variable references are literal source text.
+shellcheck_checksum_line='printf '\''%s  %s\n'\'' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$RUNNER_TEMP/shellcheck.tar.xz" | sha256sum --check'
+assert_contains "$install_text" "$shellcheck_checksum_line" "CI must verify the pinned official bundle checksum before installation"
+# shellcheck disable=SC2016 # The workflow's command substitution is literal source text.
+shellcheck_version_line='test "$(shellcheck --version | sed -n '\''s/^version: //p'\'')" = 0.11.0'
+assert_contains "$install_text" "$shellcheck_version_line" "CI must fail when the active ShellCheck is not the pinned version"
+checksum_fixture="$scratch_dir/no_shellcheck_checksum.yml"
+grep -v 'sha256sum --check' "$normalized_workflow_file" >"$checksum_fixture"
+checksum_fixture_parsed=$(parse_ci_structure "$checksum_fixture")
+checksum_fixture_text=$(ci_step_run_text "$checksum_fixture_parsed" "$(find_step_index_by_marker "$checksum_fixture_parsed" "Install jq and shellcheck")")
+assert_not_contains "$checksum_fixture_text" "$shellcheck_checksum_line" "FAILURE PROOF: removing checksum verification must be visible to the install-step guard"
+assert_contains "$checksum_fixture_text" "sudo install -m 0755" "FAILURE PROOF, control: the checksum mutant must still install the unverified binary"
+
 no_install_runblock_fixture="$scratch_dir/no_install_runblock.yml"
 awk '
   /^        run: \|$/ { c++; if (c == 1) next }
