@@ -1023,4 +1023,15 @@ case "$blank_line_proof_output" in
 esac
 assert_eq "yes" "$blank_line_message_ok" "FAILURE PROOF (U3, scenario 20d): a blank line inside a run: | block must still fail, and its failure message must name tests/test_ci.sh and the canonical layout rule"
 
+# A passing summary cannot turn a failed process (or a failed log stream) green.
+runner_fixture="$scratch_dir/runner-fixture.sh"
+printf '%s\n' '#!/bin/sh' 'echo "SUMMARY pass=1 fail=0"' 'exit 7' >"$runner_fixture"
+if runner_fixture_output=$(sh "$repo_root/tests/run.sh" "$runner_fixture" 2>&1); then runner_fixture_exit=0; else runner_fixture_exit=$?; fi
+assert_eq "1" "$runner_fixture_exit" "the runner must fail when a test exits nonzero despite a passing summary"
+assert_contains "$runner_fixture_output" "files_failed=1" "the runner must preserve the test process failure through the log pipeline"
+printf '%s\n' '#!/bin/sh' 'echo "SUMMARY pass=1 fail=0"' >"$runner_fixture"
+if runner_fixture_output=$(sh "$repo_root/tests/run.sh" "$runner_fixture" 2>&1); then runner_fixture_exit=0; else runner_fixture_exit=$?; fi
+assert_eq "0" "$runner_fixture_exit" "a passing process and summary must still succeed through streaming"
+assert_contains "$runner_fixture_output" "files_failed=0" "the successful streamed test must be counted once"
+
 assert_report

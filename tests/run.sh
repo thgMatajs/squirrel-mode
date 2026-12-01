@@ -97,16 +97,27 @@ total_pass=0
 total_fail=0
 files_run=0
 files_failed=0
+runner_scratch=$(mktemp -d "${TMPDIR:-/tmp}/squirrel-runner.XXXXXX")
+trap 'rm -rf "$runner_scratch"' EXIT
 
 for test_file in "$@"; do
   files_run=$((files_run + 1))
   echo "==== $test_file ===="
-  if output=$(sh "$test_file" 2>&1); then
-    file_exit=0
+  output_file="$runner_scratch/output"
+  status_file="$runner_scratch/status"
+  rm -f "$status_file"
+  # Stream diagnostics while retaining the test's status independently of tee.
+  if (
+    if sh "$test_file"; then test_exit=0; else test_exit=$?; fi
+    printf '%s\n' "$test_exit" >"$status_file"
+  ) 2>&1 | tee "$output_file"; then
+    stream_exit=0
   else
-    file_exit=$?
+    stream_exit=$?
   fi
-  printf '%s\n' "$output"
+  if [ -f "$status_file" ]; then file_exit=$(cat "$status_file"); else file_exit=1; fi
+  if [ "$stream_exit" -ne 0 ]; then file_exit=$stream_exit; fi
+  output=$(cat "$output_file")
 
   summary_line=$(printf '%s\n' "$output" | grep '^SUMMARY ' || true)
   if [ -z "$summary_line" ]; then
@@ -133,7 +144,7 @@ done
 echo "===================================="
 echo "TOTAL: files_run=$files_run pass=$total_pass fail=$total_fail files_failed=$files_failed"
 
-if [ "$total_fail" -gt 0 ] || [ "$files_run" -eq 0 ]; then
+if [ "$total_fail" -gt 0 ] || [ "$files_failed" -gt 0 ] || [ "$files_run" -eq 0 ]; then
   exit 1
 fi
 

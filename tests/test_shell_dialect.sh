@@ -86,6 +86,7 @@ if [ "$sh_file_count" -gt 0 ]; then
   shellcheck_failure_count=0
   for f in "$@"; do
     shellcheck_checked_count=$((shellcheck_checked_count + 1))
+    echo "ShellCheck: $f"
     if [ "$f" = "tests/lib/assert.sh" ]; then
       if shellcheck_output=$(cd "$repo_root" && shellcheck --shell=sh "$f" 2>&1); then
         shellcheck_exit=0
