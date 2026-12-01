@@ -1024,6 +1024,28 @@ esac
 assert_eq "yes" "$blank_line_message_ok" "FAILURE PROOF (U3, scenario 20d): a blank line inside a run: | block must still fail, and its failure message must name tests/test_ci.sh and the canonical layout rule"
 
 # A passing summary cannot turn a failed process (or a failed log stream) green.
+lint_fixture_bin="$scratch_dir/lint-bin"
+mkdir -p "$lint_fixture_bin"
+cat >"$lint_fixture_bin/shellcheck" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SQUIRREL_LINT_ARGS"
+SH
+chmod +x "$lint_fixture_bin/shellcheck"
+lint_args="$scratch_dir/lint-args"
+if lint_fixture_output=$(PATH="$lint_fixture_bin:$PATH" SQUIRREL_LINT_ARGS="$lint_args" SQUIRREL_CI_BOUNDED_FIXTURE_ANALYSIS=1 sh "$repo_root/tests/test_shell_dialect.sh" 2>&1); then lint_fixture_exit=0; else lint_fixture_exit=$?; fi
+assert_eq "0" "$lint_fixture_exit" "bounded fixture mode must still complete every dialect check: $lint_fixture_output"
+bounded_calls=$(grep -c -- '--extended-analysis=false' "$lint_args")
+assert_eq "1" "$bounded_calls" "CI may bound extended analysis for exactly one synthetic test harness"
+bounded_target=$(grep -- '--extended-analysis=false' "$lint_args")
+assert_contains "$bounded_target" "tests/test_hooks.sh" "bounded analysis must be restricted to the monolithic hooks fixture"
+for production_script in scripts/allow-checkpoint.sh scripts/load-profile.sh targets/codex/install.sh; do
+  assert_contains "$(cat "$lint_args")" "--shell=sh $production_script tests/lib/assert.sh" "product scripts must retain full ShellCheck analysis in CI"
+done
+: >"$lint_args"
+if lint_fixture_output=$(PATH="$lint_fixture_bin:$PATH" SQUIRREL_LINT_ARGS="$lint_args" SQUIRREL_CI_BOUNDED_FIXTURE_ANALYSIS=0 sh "$repo_root/tests/test_shell_dialect.sh" 2>&1); then lint_fixture_exit=0; else lint_fixture_exit=$?; fi
+assert_eq "0" "$lint_fixture_exit" "default analysis mode must still complete every dialect check: $lint_fixture_output"
+assert_not_contains "$(cat "$lint_args")" "--extended-analysis=false" "local/default analysis must never disable extended analysis"
+
 runner_fixture="$scratch_dir/runner-fixture.sh"
 printf '%s\n' '#!/bin/sh' 'echo "SUMMARY pass=1 fail=0"' 'exit 7' >"$runner_fixture"
 if runner_fixture_output=$(sh "$repo_root/tests/run.sh" "$runner_fixture" 2>&1); then runner_fixture_exit=0; else runner_fixture_exit=$?; fi

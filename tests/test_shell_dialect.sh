@@ -87,7 +87,17 @@ if [ "$sh_file_count" -gt 0 ]; then
   for f in "$@"; do
     shellcheck_checked_count=$((shellcheck_checked_count + 1))
     echo "ShellCheck: $f"
-    if [ "$f" = "tests/lib/assert.sh" ]; then
+    # Full analysis remains the default and always applies to product scripts.
+    # CI bounds dataflow only for this monolithic synthetic test harness: its
+    # extended analysis exceeds 4 GB locally; its behavior is tested separately.
+    if [ "$f" = "tests/test_hooks.sh" ] && [ "${SQUIRREL_CI_BOUNDED_FIXTURE_ANALYSIS:-0}" = 1 ]; then
+      echo "CI fixture-only analysis: extended dataflow disabled for $f"
+      if shellcheck_output=$(cd "$repo_root" && shellcheck --extended-analysis=false --shell=sh "$f" tests/lib/assert.sh 2>&1); then
+        shellcheck_exit=0
+      else
+        shellcheck_exit=$?
+      fi
+    elif [ "$f" = "tests/lib/assert.sh" ]; then
       if shellcheck_output=$(cd "$repo_root" && shellcheck --shell=sh "$f" 2>&1); then
         shellcheck_exit=0
       else
