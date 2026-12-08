@@ -635,7 +635,7 @@ Then stop. No suggestions, no "shall we continue?" — the user decides.
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
 **Which commands port, and why the other three cannot.**

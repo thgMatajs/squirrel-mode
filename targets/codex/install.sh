@@ -1310,6 +1310,12 @@ done
 # new skill directory. It is bundled beside the repository installer,
 # then copied into ~/.agents so installed skills never depend on this
 # source checkout. Keep its full generated banner as the ownership key.
+if [ "$action" = "uninstall" ] && [ "$pair_checkpoint" != foreign ] && [ -f "$agents_skills_dir/squirrel-checkpoint/squirrel.py" ]; then
+  echo "Would disable the squirrel-mode Codex session hook if enabled."
+  if [ "$do_write" = "yes" ]; then
+    python3 "$agents_skills_dir/squirrel-checkpoint/squirrel.py" hooks-disable || fail "Could not safely disable the Codex session hook; installed runtime was retained."
+  fi
+fi
 removed_own_runtime=no
 for cmd_name in squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   src="$repo_root/targets/codex/runtime/squirrel.py"

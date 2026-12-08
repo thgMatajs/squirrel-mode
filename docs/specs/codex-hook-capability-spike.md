@@ -1,0 +1,24 @@
+# Codex hook capability spike for issue 16
+
+## Observed on 2026-12-08
+
+- macOS 26.5.2 (25F84); Codex CLI `0.174.0-alpha.17`, bundled in ChatGPT desktop `26.1201.41126`.
+- `codex features list` reports `hooks` stable and enabled. This does not establish desktop support.
+- An isolated `CODEX_HOME` with a user `hooks.json` and copied authentication was used with `codex exec --skip-git-repo-check --dangerously-bypass-hook-trust`. A minimal Python command recorded only event name, session ID, cwd, and source; it did not record the prompt or transcript. The process succeeded and observed `SessionStart` (`source: startup`), `Stop`, and `SessionEnd`, all with the same session ID and cwd. `SessionEnd` timeout was clamped to three seconds.
+- The bypass flag means this test does **not** verify the normal hook trust flow. Only noninteractive CLI startup and normal exit were exercised; it does not prove semantic checkpoint production, context injection, desktop behavior, resume, compaction, interruption, forced termination, or concurrency.
+- A second disposable-home probe configured a `SessionStart` hook that emitted `hookSpecificOutput.additionalContext`. Without the bypass, the command exited successfully but the hook did not run. With the bypass, it ran, but the model answered `UNKNOWN` when asked for the injected test word. This single behavioral probe does not establish why the context was not used; it does not demonstrate reliable model injection or an interactive trust prompt.
+- A later isolated end-to-end probe enabled the implemented hook with trust bypass. The model created a file and saved a per-session checkpoint without an explicit save request. A fresh `codex exec` session used the saved checkpoint to report the prior work, next action, and age; `codex exec resume <session-id>` returned to the original session. This demonstrates the tested workflow with this model and configuration, not guaranteed model compliance. The temporary homes and test files were removed.
+- In a separate forced-kill probe, the model created a file and began a long-running operation; the process group was killed before any checkpoint was saved. This demonstrates a real loss window. The instruction was subsequently strengthened to request a save before long operations, but a forced kill can still occur before any successful save.
+- A disposable interactive CLI session with a logging wrapper around the real hook observed `SessionStart` for both `startup` and `compact` after `/compact` and a subsequent prompt. Automated tests separately verify that a compact event supplies the same session identifier to the model. This does not verify the desktop surface.
+- An interactive CLI probe observed `Interrupt` after Escape during a long-running turn. The implemented checkpoint integration does not depend on that event; it cannot save semantic state after the model is interrupted. Repeating the forced-kill experiment after strengthening the instruction still found no checkpoint before termination.
+- A separate interactive run without the trust bypass displayed the hook review prompt. An automated attempt to select trust produced the requested work but no checkpoint; it did not establish whether trust was actually accepted or whether the model skipped the write. Manual trust behavior remains unverified.
+
+## Reproduction
+
+Use a disposable `CODEX_HOME` with an authenticated CLI and a disposable working directory. Configure command hooks in `$CODEX_HOME/hooks.json` for `SessionStart`, `Stop`, and `SessionEnd`. Have the command parse JSON on standard input and log only `hook_event_name`, `session_id`, `cwd`, and `source`. Run `codex exec --skip-git-repo-check --dangerously-bypass-hook-trust -C <disposable-directory> 'Reply only OK'`, then inspect the event log. The bypass disables hook trust checks and is suitable only for this isolated probe; do not use it for ordinary operation. Remove the temporary home and log afterward.
+
+## Remaining gate
+
+The hook is opt-in and the explicit checkpoint skills remain the fallback. Interactive trust and desktop behavior still require real-surface verification. The CLI compaction probe confirmed event firing, while the automated test checks identity in a simulated compact event; it did not inspect the live compact payload's identity. The helper's session paths are separate from both the legacy shared Codex file and Claude's files; locks coordinate only participating Codex helper processes. The tested CLI workflow is best effort, not a guarantee that every meaningful change is saved.
+
+Related issues #2, #9, and #12 concern compaction identity, stale authorizations, and expired checkpoints. This implementation keeps its own session identity through the observed compact event, marks old checkpoints as unverified, and documents manual cleanup; it does not claim to close those broader issues or change Claude's retention policy.

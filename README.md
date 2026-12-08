@@ -112,17 +112,17 @@ type it.
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
 The hoard's own files are plain markdown under `~/.squirrel/`. Codex's explicit skills search the
 global layer and only the current repository's project layer, then read selected entries. Codex
 checkpoint and hoard skills bundle a Python 3.8+ standard-library helper; they do not rely on this
-source checkout or claim automatic lifecycle hooks or tool auto-approval. The helper also needs
+source checkout or claim tool auto-approval. The helper also needs
 `git` and `cksum` on PATH (Git identity failures are reported; confirmed non-Git paths are supported).
 Codex's per-layer `flock` covers only Codex helper processes, and selected memory reads are read-only.
 
-Codex and Cursor have no lifecycle hooks, so neither gets automatic checkpoints, session-scoped
+Codex checkpoint automation is optional; Cursor does not get automatic checkpoints, session-scoped
 off/on, or profile reinjection after a tune — a change elsewhere can leave their view stale until
 their own cadence re-reads the file. Claude Code isolates concurrent sessions (one checkpoint file
 per session, token-bound off/on) and reinjects an updated profile on the next prompt; see
@@ -135,6 +135,14 @@ support it, and squirrel-mode sets it on both skills it installs, so `/squirrel-
 in plain language to run squirrel init — calibrates every target on that machine. Full breakdown —
 which commands port and why, what each target loses — in
 [docs/OTHER-TOOLS.md](./docs/OTHER-TOOLS.md).
+
+### Codex session checkpoints
+
+After installing Codex support, opt in with `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py hooks-enable`. Open `/hooks` in the CLI to review and trust the new `SessionStart` hook; without trust, it does not run. Start a new session after enabling it. To opt out, run the same command with `hooks-disable`. Uninstall removes the hook but retains profile, checkpoint, and hoard data.
+
+The hook asks the model to save concise progress through the helper, so execution and timing are best effort, subject to model behavior, tool permissions, and hook trust. Checkpoints are separate per session under `~/.squirrel/checkpoints/codex-sessions-v1/`; the legacy explicit shared checkpoint remains unchanged. Git worktrees share a project identity, while each session has its own checkpoint. Run `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py session-list --cwd "$PWD"` to discover candidates. It examines at most 500 directory entries and shows the five newest among those examined; `truncated` warns when the limit is reached. Run the same helper with `session-show --cwd "$PWD" --session <id>` to read one. Old records are marked stale after 14 days and never grant authorization. Delete obsolete checkpoints manually; there is no automatic retention sweep for this format.
+
+Do not put credentials, financial records, or standing permissions in checkpoints. The hook does not read transcripts, and instructions request minimal summaries, but automatic redaction cannot be guaranteed. A crash or forced kill may lose work since the last successful save. CLI startup, normal work, resume, and the post-compaction hook were observed on macOS with `0.174.0-alpha.17` using isolated, explicitly trust-bypassed tests; desktop and interactive trust are not yet verified. Use the explicit skills when hooks are unavailable or untrusted. See [capability evidence](./docs/specs/codex-hook-capability-spike.md).
 
 ## Why it's shaped this way
 

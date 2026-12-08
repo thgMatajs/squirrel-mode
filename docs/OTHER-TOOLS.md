@@ -10,7 +10,7 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | Target | Always-on rules | Commands | Auto profile injection | Auto checkpoints | Hoard |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
-| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | manual, explicit `squirrel-checkpoint` / `squirrel-pickup` | manual `squirrel-stash` / `squirrel-dig` |
+| Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
 
 ## Which commands port, and why the other three cannot
@@ -21,9 +21,9 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | `plan` | ✅ | ✅ | ✅ | Same. |
 | `init` | ✅ | ✅ | ❌ | Writes `~/.squirrel/profile.md`. Codex can run shell commands. No Cursor artifact is built for this one: the reason recorded when the port set was settled — Cursor had no user-level place to install a command — stopped being true when Agent Skills landed, since `~/.cursor/skills/` is exactly that. What has *not* been established is whether a Cursor Agent Skill can write that file at all, so it stays unported rather than shipped on an assumption. |
 | `tune` | ✅ | ✅ | ❌ | Same as `init`. |
-| `pickup` | ✅ | ✅ (`squirrel-pickup`) | ❌ | Codex uses a bundled Python helper and a canonical Git repository identity; manual invocation only, with no automatic hook. |
-| `checkpoint` | ✅ (automatic maintenance) | ✅ (`squirrel-checkpoint`, opt-in) | ❌ | Codex state is an explicit, machine-local Markdown file with compare-and-swap updates; it is not automatically refreshed. |
-| `off` / `on` | ✅ | ❌ | ❌ | The sentinel is claimed by a `UserPromptSubmit` hook. No hook, no claim, and nothing to turn off anyway: Codex users edit `AGENTS.md`, Cursor users flip `alwaysApply` or delete the `.mdc`. |
+| `pickup` | ✅ | ✅ (`squirrel-pickup`) | ❌ | The explicit skill reads the original shared checkpoint; the optional hook discovers separate session files. |
+| `checkpoint` | ✅ (automatic maintenance) | ✅ (`squirrel-checkpoint`, opt-in) | ❌ | The explicit checkpoint is separate from optional per-session checkpoints. |
+| `off` / `on` | ✅ | ❌ | ❌ | Codex users can disable or enable its optional session hook; Claude's session-scoped sentinel is separate. |
 | `stash` | ✅ | ✅ (`squirrel-stash`) | ❌ | On Claude Code, the memory write itself is auto-approved by the hook, so that step costs no permission prompt. The command still costs one prompt for the `date` Bash call. Codex asks before saving and uses a bundled local helper; Claude Code's hook does not apply. |
 | `dig` | ✅ | ✅ (`squirrel-dig`) | ❌ | Codex lists bounded titles/snippets, then reads only a selected memory; project scope is isolated to the current canonical repository root. |
 | `rules` | ✅ | ❌ | ❌ | Pulls the base rules back into one conversation after Claude Code's forced output style has been turned off. Neither other target has an output style to turn off, so there is nothing for this to recover from: on Codex the rules are a block in `AGENTS.md`, on Cursor a `.mdc` rules file, and both are re-applied by restoring the file rather than by a command. |
@@ -33,9 +33,9 @@ feature set; this page states the practical consequences plainly, with no hedgin
 **Codex loses:**
 
 - **Automatic profile injection.** Nothing reads `~/.squirrel/profile.md` for you. The
-  `AGENTS.md` block instructs Codex to read that file if it exists, but there is no lifecycle hook to
+  `AGENTS.md` block instructs Codex to read that file if it exists, but this installation has no lifecycle hook to
   guarantee the read happens — it is best-effort, every session, with no verification.
-- **Automatic checkpoints.** Codex has no lifecycle hook that maintains state for you. The explicit
+- **Automatic checkpoints.** The optional Codex session hook is best effort and requires trust. See the setup and tested-surface limits in the [README](../README.md#codex-session-checkpoints). The explicit
   `squirrel-checkpoint` and `squirrel-pickup` skills use a bundled helper to find the same local
   checkpoint across a Git repository's root, subdirectories, and linked worktrees. Non-Git projects
   use their canonical directory. Missing or stale state is reported; chat history is never used to
@@ -316,9 +316,9 @@ Claude Code's concern (ADR-0003) and survive independently of any target's insta
 ## Turning the rules off
 
 Claude Code has `/squirrel:off` and `/squirrel:on` — a per-session flag, described in
-[ADR-0005](./adr/0005-session-flag-off-switch.md). Neither exists on Codex or Cursor, because both
-depend on a `UserPromptSubmit` hook that only Claude Code has. There is nothing to turn off
-automatically there — turn it off by removing or disabling the thing that is actually applying it:
+[ADR-0005](./adr/0005-session-flag-off-switch.md). Those session-scoped commands are not installed
+on Codex or Cursor. To disable the Codex checkpoint hook separately, use the `hooks-disable`
+command in the [setup instructions](../README.md#codex-session-checkpoints). To disable the rules:
 
 - **Codex:** run `targets/codex/install.sh --uninstall --yes` to remove the block from `AGENTS.md`
   entirely, or open `~/.codex/AGENTS.md` yourself and delete these two lines *and* everything between

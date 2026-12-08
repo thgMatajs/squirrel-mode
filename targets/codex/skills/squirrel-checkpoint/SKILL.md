@@ -7,7 +7,7 @@ description: "Explicitly create or update the current project's resume checkpoin
 
 # squirrel-checkpoint
 
-Run only when the user explicitly asks to save or update project state. Codex has no verified automatic checkpoint lifecycle here; never write at turn end automatically.
+Run this explicit shared-checkpoint workflow only when the user asks to save or update project state. The optional session hook maintains separate per-session checkpoints and does not alter this workflow.
 
 1. Run `python3 "$HOME/.agents/skills/squirrel-checkpoint/squirrel.py" checkpoint-show --cwd "$PWD"`.
 2. If `stale` is true, report the age and ask the user to confirm the current state before replacing it. If `body` is null, start a new checkpoint and say no prior state exists; do not reconstruct from chat history.

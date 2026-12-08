@@ -1168,6 +1168,12 @@ for f in $shipped_scripts; do
   [ -n "$f" ] || continue
   [ -f "$repo_root/$f" ] || continue
   code_only=$(grep -vE '^[[:space:]]*#' "$repo_root/$f" 2>/dev/null | strip_links_predicate | strip_codex_dig_skill_id || true)
+  # The Codex uninstaller invokes only its owned local helper to remove its
+  # hook. Keep the exception exact; every other Python invocation is rejected.
+  if [ "$f" = targets/codex/install.sh ]; then
+    # shellcheck disable=SC2016 # Match the literal installer source line.
+    code_only=$(printf '%s\n' "$code_only" | grep -Fv '    python3 "$agents_skills_dir/squirrel-checkpoint/squirrel.py" hooks-disable || fail "Could not safely disable the Codex session hook; installed runtime was retained."' || true)
+  fi
   if printf '%s\n' "$code_only" | grep -qwE "$NETWORK_COMMAND_REGEX" 2>/dev/null; then
     network_hits="$network_hits $f"
   fi

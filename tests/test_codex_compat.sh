@@ -56,6 +56,89 @@ path=$(printf '%s' "$show" | python3 -c 'import json,sys; print(json.load(sys.st
 touch -t 202001010000 "$path"
 assert_contains "$(python3 "$runtime" checkpoint-show --cwd "$tmp/repo")" '"stale": true' "old checkpoint is marked stale"
 
+printf '## Doing\nSession A\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session session-a --expected missing >"$tmp/session-a"
+printf '## Doing\nSession B\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/worktree" --session session-b --expected missing >"$tmp/session-b"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo/subdir" --session session-a)" 'Session A' "session A is shared across worktrees"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session session-b)" 'Session B' "session B does not overwrite session A"
+assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/worktree")" 'session-a' "session discovery finds prior session"
+session_revision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$tmp/session-a")
+printf '## Doing\nSession A\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session session-a --expected "$session_revision" >"$tmp/session-unchanged"
+assert_contains "$(cat "$tmp/session-unchanged")" '"changed": false' "unchanged checkpoint is not rewritten"
+if printf '## Doing\nConflict\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session session-a --expected missing >"$tmp/session-conflict" 2>&1; then
+  cas=unexpected-success
+else
+  cas=$(cat "$tmp/session-conflict")
+fi
+assert_contains "$cas" "changed since it was read" "session checkpoint rejects stale revision"
+if python3 "$runtime" session-show --cwd "$tmp/repo" --session '../outside' >"$tmp/session-invalid" 2>&1; then
+  invalid=unexpected-success
+else
+  invalid=$(cat "$tmp/session-invalid")
+fi
+assert_contains "$invalid" "invalid session identifier" "session identity cannot escape checkpoint directory"
+if printf 'malformed\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session bad --expected missing >"$tmp/session-invalid" 2>&1; then
+  invalid=unexpected-success
+else
+  invalid=$(cat "$tmp/session-invalid")
+fi
+assert_contains "$invalid" "malformed session checkpoint" "malformed checkpoint is rejected"
+if printf '## Doing\nPaid R$ 123,45\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session private --expected missing >"$tmp/session-private" 2>&1; then
+  private=unexpected-success
+else
+  private=$(cat "$tmp/session-private")
+fi
+assert_contains "$private" "possible credential or financial amount" "session checkpoint rejects obvious financial amounts"
+session_path=$(python3 "$runtime" session-show --cwd "$tmp/repo" --session session-b | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')
+touch -t 202001010000 "$session_path"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/worktree" --session session-b)" '"stale": true' "old session checkpoint is marked stale"
+session_dir=$(dirname "$session_path")
+printf 'broken\n' >"$session_dir/malformed.md"
+assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/repo")" '"error": "unreadable or unsafe checkpoint"' "discovery reports malformed checkpoint"
+ln -s "$session_path" "$session_dir/unsafe.md"
+assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/repo")" '"error": "unreadable or unsafe checkpoint"' "discovery refuses symlink checkpoints"
+race=$(python3 - "$runtime" "$tmp/repo" <<'PY'
+import subprocess, sys
+runtime, cwd = sys.argv[1:]
+cmd = [sys.executable, runtime, 'session-write', '--cwd', cwd, '--session', 'race', '--expected', 'missing']
+procs = [subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+for p in procs:
+    p.stdin.write(b'## Doing\nRace\n## Next\nContinue\n')
+    p.stdin.close()
+for p in procs:
+    p.wait()
+print(sorted(p.returncode for p in procs))
+PY
+)
+assert_eq '[0, 2]' "$race" "concurrent writes detect competing revision"
+
+printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}' >"$home/.codex/hooks.json"
+python3 "$runtime" hooks-enable >"$tmp/hooks-enabled"
+assert_contains "$(cat "$home/.codex/hooks.json")" 'session-hook' "opt-in installs session hook"
+assert_contains "$(cat "$home/.codex/hooks.json")" '"Stop"' "opt-in preserves other hooks"
+printf '{"hook_event_name":"SessionStart","session_id":"session-a","cwd":"%s","source":"resume"}' "$tmp/repo" | python3 "$runtime" session-hook >"$tmp/hook-context"
+assert_contains "$(cat "$tmp/hook-context")" 'session-show' "hook injects checkpoint instructions"
+assert_contains "$(cat "$tmp/hook-context")" 'session-a' "hook injects session identity"
+printf '{"hook_event_name":"SessionStart","session_id":"session-a","cwd":"%s","source":"compact"}' "$tmp/repo" | python3 "$runtime" session-hook >"$tmp/hook-compact"
+assert_contains "$(cat "$tmp/hook-compact")" 'source: compact' "compaction restores session instructions"
+assert_contains "$(cat "$tmp/hook-compact")" 'session-a' "compaction retains session identity"
+printf '[]' | python3 "$runtime" session-hook >"$tmp/hook-error"
+assert_contains "$(cat "$tmp/hook-error")" '"systemMessage"' "invalid hook input warns without blocking"
+python3 "$runtime" hooks-disable >"$tmp/hooks-disabled"
+assert_contains "$(cat "$home/.codex/hooks.json")" '"Stop"' "opt-out preserves other hooks"
+if grep -q 'session-hook' "$home/.codex/hooks.json"; then disabled=no; else disabled=yes; fi
+assert_eq yes "$disabled" "opt-out removes own hook"
+python3 "$runtime" hooks-enable >"$tmp/hooks-enabled-again"
+python3 - "$home/.codex/hooks.json" <<'PY'
+import json,sys
+path = sys.argv[1]
+with open(path) as f: config = json.load(f)
+config['hooks']['SessionStart'][0]['hooks'][0]['timeout'] = 8
+with open(path, 'w') as f: json.dump(config, f)
+PY
+if python3 "$runtime" hooks-disable >"$tmp/hooks-modified" 2>&1; then modified=unexpected-success; else modified=$(cat "$tmp/hooks-modified"); fi
+assert_contains "$modified" "hook was modified" "opt-out refuses to erase a modified hook"
+printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}' >"$home/.codex/hooks.json"
+
 canonical_repo=$(cd "$tmp/repo" && pwd -P)
 legacy_slug=$(printf '%s' "$canonical_repo" | cksum | awk -v base="$(basename "$canonical_repo")" '{print base "-" $1}')
 mkdir -p "$home/.squirrel/hoard/global" "$home/.squirrel/hoard/projects/$legacy_slug"
@@ -305,7 +388,11 @@ export HOME="$home"
 
 mkdir -p "$home/.agents/skills/squirrel-dig"
 printf 'foreign\n' >"$home/.agents/skills/squirrel-dig/foreign.txt"
+python3 "$home/.agents/skills/squirrel-checkpoint/squirrel.py" hooks-enable >"$tmp/installed-hook.out"
 sh "$repo_root/targets/codex/install.sh" --uninstall --yes >"$tmp/uninstall.out"
+if grep -q 'session-hook' "$home/.codex/hooks.json"; then disabled=no; else disabled=yes; fi
+assert_eq yes "$disabled" "uninstall removes owned hook"
+assert_file_exists "$session_path" "uninstall preserves session checkpoint"
 assert_file_exists "$home/.agents/skills/squirrel-dig/foreign.txt" "uninstall preserves foreign skill files"
 assert_file_exists "$home/.squirrel/hoard/global/20261130T000000Z-global-test.md" "uninstall preserves hoard data"
 [ ! -e "$home/.agents/skills/squirrel-checkpoint/SKILL.md" ] && no_skill=removed || no_skill=present
