@@ -731,13 +731,59 @@ session_off_token() {
   return 0
 }
 
+# resolve_project_root <cwd>: canonicalises <cwd> to the Git repository
+# root when inside a Git repo (via --git-common-dir, so main checkout,
+# subdirectories, and linked worktrees resolve to the same root), or
+# falls back to canonical <cwd> outside Git or when `git` is unavailable.
+resolve_project_root() {
+  rpr_cwd=$1
+  if [ -n "$rpr_cwd" ] && [ -d "$rpr_cwd" ] && command -v git >/dev/null 2>&1; then
+    if rpr_common=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; git -C "$rpr_cwd" rev-parse --git-common-dir 2>/dev/null) && [ -n "$rpr_common" ]; then
+      case "$rpr_common" in
+        /*) ;;
+        *) rpr_common="$rpr_cwd/$rpr_common" ;;
+      esac
+      if [ -d "$rpr_common" ]; then
+        rpr_resolved=$(cd -P -- "$rpr_common" 2>/dev/null && pwd -P) || rpr_resolved=""
+        if [ -n "$rpr_resolved" ]; then
+          case "$rpr_resolved" in
+            */.git) rpr_resolved=${rpr_resolved%/.git} ;;
+          esac
+          [ -n "$rpr_resolved" ] || rpr_resolved="/"
+          printf '%s' "$rpr_resolved"
+          return 0
+        fi
+      fi
+    fi
+  fi
+  if [ -n "$rpr_cwd" ] && [ -d "$rpr_cwd" ]; then
+    rpr_resolved=$(cd -P -- "$rpr_cwd" 2>/dev/null && pwd -P) || rpr_resolved=""
+    if [ -n "$rpr_resolved" ]; then
+      printf '%s' "$rpr_resolved"
+      return 0
+    fi
+  fi
+  case "$rpr_cwd" in
+    ?*/)
+      while :; do
+        case "$rpr_cwd" in
+          ?*/) rpr_cwd=${rpr_cwd%/} ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
+  printf '%s' "$rpr_cwd"
+}
+
 project_slug() {
   cwd_in=$1
-  base=$(basename "$cwd_in" 2>/dev/null) || base=""
+  root=$(resolve_project_root "$cwd_in") || root="$cwd_in"
+  base=$(basename "$root" 2>/dev/null) || base=""
   [ -n "$base" ] || base="root"
   safe_base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._-' '-')
   [ -n "$safe_base" ] || safe_base="root"
-  hash=$(compute_hash "$cwd_in")
+  hash=$(compute_hash "$root")
   [ -n "$hash" ] || hash="0"
   printf '%s-%s' "$safe_base" "$hash"
 }
