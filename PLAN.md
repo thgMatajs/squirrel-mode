@@ -400,9 +400,9 @@ tone: neutral              # neutral | warm | terse
     not announce it, do not ask. At most **one write per turn**, and only when `Doing` or `Next`
     actually changed. Append finished items to the Done log, keeping the last 10. The file's shape is
     fixed so two sessions produce foldable files: `##` sections in the order `Doing` (one line),
-    `Next` (the single startable step), `Open decisions` (only when there are any), `Done` (the
+    `Next` (the single startable step), `Waiting on` (only when waiting on someone or something; one line per external blocker: what and who/system), `Open decisions` (only when there are any), `Done` (the
     finished items) — never a heading with nothing under it, omit the section instead. Read and
-    written with the `Read` and `Write` tools, never a shell command: the `PreToolUse` matcher is an
+    written with the `Read`, `Edit`, and `Write` tools, never a shell command: the `PreToolUse` matcher is an
     exact-string list (`Write|Edit|Read`), so only those carry the auto-approval, and a `Bash`
     heredoc — what the model reaches for when the rule is tool-agnostic — always prompts (ADR-0002).
     *Never describe this as happening without the user's knowledge. Tool calls are always visible in
@@ -604,6 +604,8 @@ updated: <ISO timestamp>
 <current task, one line>
 ## Next
 <the single next step>
+## Waiting on
+- <what and who/system, if any>
 ## Open decisions
 - <unresolved choices, if any>
 ## Done

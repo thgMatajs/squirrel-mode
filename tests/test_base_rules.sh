@@ -1117,7 +1117,7 @@ assert_not_contains "$rule_14_body" "$RULE14_RETIRED_PATH_SHAPE" "D2: rule 14 mu
 # disappears from rule 14's body. Built with grep -vxF against whole
 # lines, the same technique assertion 32 uses, since every paragraph in
 # this canonical source is one long line.
-RULE14_D2_SENTENCE="When a meaningful unit of work completes, update this session's own checkpoint file with the new Doing and Next state, and append finished items to the Done log, keeping only the last 10 entries in that file. The file is named for you in context, on the \`Project checkpoint path:\` line injected at the start of the session: use that path exactly as given, and never compute, guess, or re-derive one. Every other file in that project's checkpoint directory belongs to a different session; leave them alone, and let \`/squirrel:pickup\` be the one that reads across them. Write with no commentary in the response: do not announce the write and do not ask permission first. Make at most one such write per turn, and only when Doing or Next actually changed."
+RULE14_D2_SENTENCE="When a meaningful unit of work completes, update this session's own checkpoint file with the new Doing and Next state, and append finished items to the Done log, keeping only the last 10 entries in that file. The file is named for you in context, on the \`Project checkpoint path:\` line injected at the start of the session: use that path exactly as given, and never compute, guess, or re-derive one. If the injected \`Project checkpoint path:\` line is absent after compaction, do not guess or reuse a path from memory or a compaction summary - wait until \`Project checkpoint path:\` is in context. Every other file in that project's checkpoint directory belongs to a different session; leave them alone, and let \`/squirrel:pickup\` be the one that reads across them. Write with no commentary in the response: do not announce the write and do not ask permission first. Make at most one such write per turn, and only when Doing or Next actually changed."
 
 rule14_d2_mutant_content=$(grep -vxF "$RULE14_D2_SENTENCE" "$base_rules_file")
 rule14_d2_mutant_body=$(extract_rule_body_from_content "$rule14_d2_mutant_content" 14)
@@ -1171,12 +1171,12 @@ assert_eq "yes" "$rule14_d2_reintro_found" "FAILURE PROOF (D2, negative pin): re
 # shellcheck disable=SC2016 # single-quoted deliberately: literal
 # backtick-quoted section names searched for in the rules' own markdown,
 # not command substitution.
-RULE14_SHAPE_ORDER_PHRASE='`Doing` (one line), `Next` (the single startable step), `Open decisions` (only when there are any), `Done` (the finished items)'
+RULE14_SHAPE_ORDER_PHRASE='`Doing` (one line), `Next` (the single startable step), `Waiting on` (only when waiting on someone or something; one line per external blocker: what and who/system), `Open decisions` (only when there are any), `Done` (the finished items)'
 RULE14_SHAPE_NONEMPTY_PHRASE="a heading with nothing under it"
 
-assert_contains "$rule_14_body" "$RULE14_SHAPE_ORDER_PHRASE" "rule 14's canonical body must name the checkpoint's four sections in order, with Open decisions marked conditional and Done last - without it the rule mandates a file whose shape is left to each session to invent"
+assert_contains "$rule_14_body" "$RULE14_SHAPE_ORDER_PHRASE" "rule 14's canonical body must name the checkpoint's five sections in order, with Waiting on and Open decisions marked conditional and Done last - without it the rule mandates a file whose shape is left to each session to invent"
 assert_contains "$rule_14_body" "$RULE14_SHAPE_NONEMPTY_PHRASE" "rule 14's canonical body must forbid a section heading with nothing under it - the empty '## Doing' is the exact failure observed live"
-assert_contains "$plan_rule_14_flat" "$RULE14_SHAPE_ORDER_PHRASE" "PLAN.md's rule-14 summary must name the same four sections in the same order as rules/base-rules.md (cross-file agreement, invariant 6e)"
+assert_contains "$plan_rule_14_flat" "$RULE14_SHAPE_ORDER_PHRASE" "PLAN.md's rule-14 summary must name the same five sections in the same order as rules/base-rules.md (cross-file agreement, invariant 6e)"
 assert_contains "$plan_rule_14_flat" "$RULE14_SHAPE_NONEMPTY_PHRASE" "PLAN.md's rule-14 summary must carry the same no-empty-heading requirement as rules/base-rules.md (cross-file agreement, invariant 6e)"
 
 # The order pinned above must also be the order PLAN.md's own worked
@@ -1192,7 +1192,7 @@ plan_checkpoint_template=$(awk '
   grab { print }
 ' "$plan_file")
 plan_template_heading_order=$(printf '%s\n' "$plan_checkpoint_template" | sed -n 's/^## //p' | tr '\n' ' ' | sed 's/ *$//')
-assert_eq "Doing Next Open decisions Done" "$plan_template_heading_order" "PLAN.md's worked checkpoint template must use the same section order rule 14 now mandates"
+assert_eq "Doing Next Waiting on Open decisions Done" "$plan_template_heading_order" "PLAN.md's worked checkpoint template must use the same section order rule 14 now mandates"
 
 # --- 36. Rule 14 names the tools its auto-approval actually covers -----
 #
@@ -1214,19 +1214,19 @@ assert_eq "Doing Next Open decisions Done" "$plan_template_heading_order" "PLAN.
 # shellcheck disable=SC2016 # single-quoted deliberately: literal
 # backtick-quoted tool names searched for in the rule's own markdown, not
 # command substitution.
-RULE14_TOOLS_PHRASE='`Read` and `Write` tools'
+RULE14_TOOLS_PHRASE='`Read`, `Edit`, and `Write` tools'
 RULE14_NO_SHELL_PHRASE="never a shell command"
 
-assert_contains "$rule_14_body" "$RULE14_TOOLS_PHRASE" "rule 14's canonical body must name the Read and Write tools - the PreToolUse auto-approval covers exactly those, and a tool-agnostic rule sends the model to a Bash heredoc that always prompts"
+assert_contains "$rule_14_body" "$RULE14_TOOLS_PHRASE" "rule 14's canonical body must name the Read, Edit, and Write tools - the PreToolUse auto-approval covers exactly those, and a tool-agnostic rule sends the model to a Bash heredoc that always prompts"
 assert_contains "$rule_14_body" "$RULE14_NO_SHELL_PHRASE" "rule 14's canonical body must rule out a shell command for the checkpoint write, since this plugin registers no hook that runs on one"
-assert_contains "$plan_rule_14_flat" "$RULE14_TOOLS_PHRASE" "PLAN.md's rule-14 summary must name the same two tools as rules/base-rules.md (cross-file agreement, invariant 6e)"
+assert_contains "$plan_rule_14_flat" "$RULE14_TOOLS_PHRASE" "PLAN.md's rule-14 summary must name the same three tools as rules/base-rules.md (cross-file agreement, invariant 6e)"
 assert_contains "$plan_rule_14_flat" "$RULE14_NO_SHELL_PHRASE" "PLAN.md's rule-14 summary must rule out a shell command the same way rules/base-rules.md does (cross-file agreement, invariant 6e)"
 
 # FAILURE PROOF (36): deleting the tool-naming sentence from an in-memory
 # mutant must remove both phrases from rule 14's body while leaving the
 # shape paragraph - pinned just above - untouched, so the two paragraphs'
 # pins cannot rise and fall together.
-rule14_tools_mutant_content=$(grep -v -F "Use the \`Read\` and \`Write\` tools on this file" "$base_rules_file")
+rule14_tools_mutant_content=$(grep -v -F "Use the \`Read\`, \`Edit\`, and \`Write\` tools on this file" "$base_rules_file")
 rule14_tools_mutant_body=$(extract_rule_body_from_content "$rule14_tools_mutant_content" 14)
 
 for rule14_tools_phrase in "$RULE14_TOOLS_PHRASE" "$RULE14_NO_SHELL_PHRASE"; do
@@ -1261,5 +1261,16 @@ done
 assert_contains "$rule14_shape_mutant_body" "$RULE14_INJECTED_PATH_PHRASE" "FAILURE PROOF (35, independence): deleting rule 14's shape paragraph must leave the SEPARATE injected-path sentence in place"
 assert_contains "$rule14_shape_mutant_body" "$RULE14_FAILURE_PHRASE" "FAILURE PROOF (35, independence): deleting rule 14's shape paragraph must leave the SEPARATE failure-report sentence in place"
 assert_contains "$rule14_shape_mutant_body" "$RULE14_SLOT_PHRASE" "FAILURE PROOF (35, independence): deleting rule 14's shape paragraph must leave the SEPARATE slot-placement sentence in place"
+
+# --- 37. Rule 14 regression pins (compaction path, Read-before-Write/Edit, untrusted data) ---
+RULE14_COMPACT_PATH_PHRASE="If the injected \`Project checkpoint path:\` line is absent after compaction, do not guess or reuse a path from memory or a compaction summary - wait until \`Project checkpoint path:\` is in context."
+RULE14_READ_BEFORE_WRITE_PHRASE="Always \`Read\` an existing checkpoint before overwriting it with \`Write\`, or use \`Edit\` for incremental updates"
+RULE14_NO_STANDING_AUTH_PHRASE="never store standing authorizations (\`Allowed:\` / \`Not allowed:\`) in a checkpoint"
+RULE14_TRACKER_POINTERS_PHRASE="Write pointers to authoritative trackers (issues, PRs, plans) instead of duplicating their state."
+
+assert_contains "$rule_14_body" "$RULE14_COMPACT_PATH_PHRASE" "rule 14 must forbid guessing or reusing a checkpoint path after compaction when Project checkpoint path: is absent"
+assert_contains "$rule_14_body" "$RULE14_READ_BEFORE_WRITE_PHRASE" "rule 14 must require Read before Write on an existing checkpoint, or Edit for incremental updates"
+assert_contains "$rule_14_body" "$RULE14_NO_STANDING_AUTH_PHRASE" "rule 14 must forbid storing standing authorizations in a checkpoint"
+assert_contains "$rule_14_body" "$RULE14_TRACKER_POINTERS_PHRASE" "rule 14 must require pointers to authoritative trackers instead of duplicating their state"
 
 assert_report
