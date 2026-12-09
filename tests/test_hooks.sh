@@ -30,6 +30,7 @@ hooks_json="$repo_root/hooks/hooks.json"
 load_profile_script="$repo_root/scripts/load-profile.sh"
 check_off_flag_script="$repo_root/scripts/check-off-flag.sh"
 allow_checkpoint_script="$repo_root/scripts/allow-checkpoint.sh"
+check_stale_checkpoint_script="$repo_root/scripts/check-stale-checkpoint.sh"
 
 # --- Cleanup ----------------------------------------------------------
 #
@@ -694,9 +695,12 @@ assert_eq "1" "$session_start_count" "hooks.json must define exactly one Session
 pretooluse_count=$(jq -r '(.hooks.PreToolUse // []) | length' "$hooks_json" 2>/dev/null) || pretooluse_count="<jq error>"
 assert_eq "1" "$pretooluse_count" "hooks.json must define exactly one PreToolUse matcher entry"
 
+stop_count=$(jq -r '(.hooks.Stop // []) | length' "$hooks_json" 2>/dev/null) || stop_count="<jq error>"
+assert_eq "1" "$stop_count" "hooks.json must define exactly one Stop matcher entry"
+
 all_commands=$(jq -r '.hooks[][] | .hooks[]?.command // empty' "$hooks_json" 2>/dev/null) || all_commands=""
 command_count=$(printf '%s\n' "$all_commands" | grep -c '.' || true)
-assert_eq "4" "$command_count" "hooks.json must define exactly 4 hook commands total (SessionStart load-profile, UserPromptSubmit check-off-flag + load-profile, PreToolUse allow-checkpoint)"
+assert_eq "5" "$command_count" "hooks.json must define exactly 5 hook commands total (SessionStart load-profile, UserPromptSubmit check-off-flag + load-profile, PreToolUse allow-checkpoint, Stop check-stale-checkpoint)"
 
 # Collect commands into positional parameters (never a piped while-read
 # loop, which would fork a subshell and silently discard every
@@ -734,6 +738,7 @@ done
 assert_file_exists "$load_profile_script" "scripts/load-profile.sh must exist"
 assert_file_exists "$check_off_flag_script" "scripts/check-off-flag.sh must exist"
 assert_file_exists "$allow_checkpoint_script" "scripts/allow-checkpoint.sh must exist"
+assert_file_exists "$check_stale_checkpoint_script" "scripts/check-stale-checkpoint.sh must exist"
 
 # ==========================================================================
 # 2. load-profile.sh - fresh install, nothing under ~/.squirrel/
@@ -1331,7 +1336,7 @@ while [ "$i6g7" -le 12 ]; do
   i6g7=$((i6g7 + 1))
 done
 touch -t 202301010000 "$home6g7/victim-6g7/file1.md"
-slug6g7="$(basename "$cwd6g7")-$(printf '%s' "$cwd6g7" | cksum | awk '{print $1}')"
+slug6g7=$(root6g7=$(cd -P -- "$cwd6g7" 2>/dev/null && pwd -P); printf '%s-%s' "$(basename "$root6g7")" "$(printf '%s' "$root6g7" | cksum | awk '{print $1}')")
 ln -s "$home6g7/victim-6g7" "$home6g7/.squirrel/checkpoints/$slug6g7"
 stdin6g7=$(printf '{"session_id":"sess-6g7","cwd":"%s","hook_event_name":"SessionStart"}' "$cwd6g7")
 
@@ -7477,7 +7482,7 @@ while [ "$i_fpB1" -le 12 ]; do
   i_fpB1=$((i_fpB1 + 1))
 done
 touch -t 202301010000 "$fpB1_home/victim-fpB1/file1.md"
-fpB1_slug="$(basename "$fpB1_cwd")-$(printf '%s' "$fpB1_cwd" | cksum | awk '{print $1}')"
+fpB1_slug=$(fpB1_root=$(cd -P -- "$fpB1_cwd" 2>/dev/null && pwd -P); printf '%s-%s' "$(basename "$fpB1_root")" "$(printf '%s' "$fpB1_root" | cksum | awk '{print $1}')")
 ln -s "$fpB1_home/victim-fpB1" "$fpB1_home/.squirrel/checkpoints/$fpB1_slug"
 fpB1_stdin=$(printf '{"session_id":"sess-fpB1","cwd":"%s","hook_event_name":"SessionStart"}' "$fpB1_cwd")
 fpB1_ctx=$(extract_ctx "$(capture_stdout "$fpB1_script" "$fpB1_home" "$fpB1_stdin")")
@@ -11657,6 +11662,159 @@ upsH21cout=$(capture_stdout_with_path "$fpH21c_script" "$homeH21c" "$noawk_pathH
 assert_contains "$upsH21cout" "squirrel-mode: cannot bound the profile for reinjection" "FAILURE PROOF (HOARD-21c), control: the mutant still SAYS what went wrong - the mutation moves the stamp, it does not restore the silence, which is what makes the two halves separable"
 assert_eq "yes" "$([ -f "$homeH21c/.squirrel/profile-seen/sH21" ] && echo yes || echo no)" "FAILURE PROOF (HOARD-21c): stamping before the body is prepared marks the session as having seen a profile it was never shown"
 assert_not_contains "$(capture_stdout "$fpH21c_script" "$homeH21c" "$stdinH21")" "PB_H21_BODY_MARKER" "FAILURE PROOF (HOARD-21c): so the next prompt, with awk back on PATH, reinjects NOTHING - the profile is gone for the rest of that session. This is what HOARD-21's recovery assertion is measuring"
+
+# ==========================================================================
+# CCR-05 / CA-01 (#1): Git root + subdirectory + linked worktree share the
+# same Project checkpoint directory and Project checkpoint path for the same
+# session_id; non-Git directory keeps a cwd-based slug.
+# ==========================================================================
+homeCA01=$(new_home)
+wsCA01=$(mktemp -d "$scratch_root/ca01.XXXXXX")
+repoCA01="$wsCA01/repo"
+subCA01="$repoCA01/sub/dir"
+wtCA01="$wsCA01/wt"
+nongitCA01="$wsCA01/nongit"
+mkdir -p "$subCA01" "$nongitCA01"
+git -C "$repoCA01" init -q
+git -C "$repoCA01" config user.email "test@example.com"
+git -C "$repoCA01" config user.name "Test"
+git -C "$repoCA01" commit -q --allow-empty -m "init"
+git -C "$repoCA01" worktree add -q -b wt-ca01 "$wtCA01"
+
+stdinCA01_root=$(printf '{"session_id":"sCA01","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$repoCA01")
+stdinCA01_sub=$(printf '{"session_id":"sCA01","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$subCA01")
+stdinCA01_wt=$(printf '{"session_id":"sCA01","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$wtCA01")
+stdinCA01_nongit=$(printf '{"session_id":"sCA01","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$nongitCA01")
+
+ctxCA01_root=$(capture_stdout "$load_profile_script" "$homeCA01" "$stdinCA01_root" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null) || ctxCA01_root=""
+ctxCA01_sub=$(capture_stdout "$load_profile_script" "$homeCA01" "$stdinCA01_sub" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null) || ctxCA01_sub=""
+ctxCA01_wt=$(capture_stdout "$load_profile_script" "$homeCA01" "$stdinCA01_wt" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null) || ctxCA01_wt=""
+ctxCA01_nongit=$(capture_stdout "$load_profile_script" "$homeCA01" "$stdinCA01_nongit" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null) || ctxCA01_nongit=""
+
+dirCA01_root=$(printf '%s\n' "$ctxCA01_root" | sed -n 's/^Project checkpoint directory: //p' | head -n 1)
+dirCA01_sub=$(printf '%s\n' "$ctxCA01_sub" | sed -n 's/^Project checkpoint directory: //p' | head -n 1)
+dirCA01_wt=$(printf '%s\n' "$ctxCA01_wt" | sed -n 's/^Project checkpoint directory: //p' | head -n 1)
+dirCA01_nongit=$(printf '%s\n' "$ctxCA01_nongit" | sed -n 's/^Project checkpoint directory: //p' | head -n 1)
+
+pathCA01_root=$(printf '%s\n' "$ctxCA01_root" | sed -n 's/^Project checkpoint path: //p' | head -n 1)
+pathCA01_sub=$(printf '%s\n' "$ctxCA01_sub" | sed -n 's/^Project checkpoint path: //p' | head -n 1)
+pathCA01_wt=$(printf '%s\n' "$ctxCA01_wt" | sed -n 's/^Project checkpoint path: //p' | head -n 1)
+
+assert_eq "yes" "$([ -n "$dirCA01_root" ] && echo yes || echo no)" "CA-01: Git repo root must emit a non-empty Project checkpoint directory"
+assert_eq "$dirCA01_root" "$dirCA01_sub" "CA-01: subdirectory must resolve to the same Project checkpoint directory as Git root"
+assert_eq "$dirCA01_root" "$dirCA01_wt" "CA-01: linked worktree must resolve to the same Project checkpoint directory as Git root"
+assert_eq "yes" "$([ -n "$pathCA01_root" ] && echo yes || echo no)" "CA-01: Git repo root must emit a non-empty Project checkpoint path"
+assert_eq "$pathCA01_root" "$pathCA01_sub" "CA-01: subdirectory must resolve to the same Project checkpoint path as Git root"
+assert_eq "$pathCA01_root" "$pathCA01_wt" "CA-01: linked worktree must resolve to the same Project checkpoint path as Git root"
+assert_eq "yes" "$([ -n "$dirCA01_nongit" ] && [ "$dirCA01_nongit" != "$dirCA01_root" ] && echo yes || echo no)" "CA-01: non-Git directory must use its own cwd-based checkpoint directory"
+assert_contains "$dirCA01_nongit" "/nongit-" "CA-01: non-Git directory slug must be derived from its own basename"
+
+# ==========================================================================
+# CCR-05 / CA-02 (#2): SessionStart with source: "compact" and the same
+# session_id emits the exact same Project checkpoint path as startup.
+# ==========================================================================
+homeCA02=$(new_home)
+cwdCA02="$homeCA02/proj-ca02"
+mkdir -p "$cwdCA02"
+stdinCA02_startup=$(printf '{"session_id":"sCA02","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$cwdCA02")
+stdinCA02_compact=$(printf '{"session_id":"sCA02","cwd":"%s","hook_event_name":"SessionStart","source":"compact"}' "$cwdCA02")
+
+pathCA02_startup=$(capture_stdout "$load_profile_script" "$homeCA02" "$stdinCA02_startup" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint path: //p' | head -n 1) || pathCA02_startup=""
+pathCA02_compact=$(capture_stdout "$load_profile_script" "$homeCA02" "$stdinCA02_compact" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint path: //p' | head -n 1) || pathCA02_compact=""
+
+assert_eq "yes" "$([ -n "$pathCA02_startup" ] && echo yes || echo no)" "CA-02: startup must emit a non-empty Project checkpoint path"
+assert_eq "$pathCA02_startup" "$pathCA02_compact" "CA-02: compact with the same session_id must emit the exact same Project checkpoint path as startup"
+
+# ==========================================================================
+# CCR-05 / CA-05 (#12): Checkpoint directory with one fresh file and one
+# 30-day-old file -> load-profile.sh excludes the 30-day-old file, emits
+# the older-checkpoints-ignored notice, and preserves the old file on disk.
+# ==========================================================================
+homeCA05=$(new_home)
+cwdCA05="$homeCA05/proj-ca05"
+mkdir -p "$cwdCA05"
+stdinCA05_init=$(printf '{"session_id":"sCA05-init","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$cwdCA05")
+ckpt_dirCA05=$(capture_stdout "$load_profile_script" "$homeCA05" "$stdinCA05_init" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || ckpt_dirCA05=""
+mkdir -p "$ckpt_dirCA05"
+printf '## Doing\nfresh\n' >"$ckpt_dirCA05/fresh.md"
+printf '## Doing\nstale\n' >"$ckpt_dirCA05/stale.md"
+old_tsCA05=$(TZ=UTC date -v-30d +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC date -d '30 days ago' +%Y%m%d%H%M.%S 2>/dev/null || printf '202001010000.00')
+TZ=UTC touch -t "$old_tsCA05" "$ckpt_dirCA05/stale.md"
+
+stdinCA05=$(printf '{"session_id":"sCA05","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$cwdCA05")
+ctxCA05=$(capture_stdout "$load_profile_script" "$homeCA05" "$stdinCA05" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null) || ctxCA05=""
+
+assert_contains "$ctxCA05" "$ckpt_dirCA05/fresh.md" "CA-05: fresh checkpoint file must be included in SessionStart output"
+assert_not_contains "$ctxCA05" "$ckpt_dirCA05/stale.md" "CA-05: 30-day-old checkpoint file must be excluded from SessionStart output"
+assert_contains "$ctxCA05" "(older checkpoints ignored: 1 older than 14 days - session " "CA-05: load-profile.sh must emit older-checkpoints-ignored notice with session token"
+assert_file_exists "$ckpt_dirCA05/stale.md" "CA-05: load-profile.sh must preserve the 30-day-old checkpoint file on disk"
+
+# ==========================================================================
+# CCR-05 / CA-06 (#9): scripts/check-stale-checkpoint.sh Stop hook tests.
+# ==========================================================================
+homeCA06=$(new_home)
+cwdCA06="$homeCA06/proj-ca06"
+mkdir -p "$cwdCA06"
+stdinCA06_init=$(printf '{"session_id":"sCA06","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$cwdCA06")
+ckptCA06=$(capture_stdout "$load_profile_script" "$homeCA06" "$stdinCA06_init" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint path: //p' | head -n 1) || ckptCA06=""
+mkdir -p "$(dirname "$ckptCA06")"
+printf '## Doing\nold work\n' >"$ckptCA06"
+TZ=UTC touch -t 202001010000.00 "$ckptCA06"
+
+txCA06_stale="$homeCA06/tx-stale.jsonl"
+cat >"$txCA06_stale" <<EOF
+{"type":"user","message":{"role":"user","content":"implement feature"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Write","input":{"file_path":"$cwdCA06/app.sh","content":"x"}},{"type":"tool_use","name":"Bash","input":{"command":"git commit -m test"}}]}}
+EOF
+
+stdinCA06_stale=$(printf '{"session_id":"sCA06","cwd":"%s","transcript_path":"%s","stop_hook_active":false}' "$cwdCA06" "$txCA06_stale")
+exitCA06_stale=$(capture_exit "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_stale")
+outCA06_stale=$(capture_stdout "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_stale")
+
+assert_eq "0" "$exitCA06_stale" "CA-06: check-stale-checkpoint.sh must exit 0 on stale checkpoint"
+assert_contains "$outCA06_stale" '"systemMessage"' "CA-06: stale checkpoint after Write / git commit must emit systemMessage"
+
+txCA06_clean="$homeCA06/tx-clean.jsonl"
+cat >"$txCA06_clean" <<EOF
+{"type":"user","message":{"role":"user","content":"read file"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"$cwdCA06/app.sh"}}]}}
+EOF
+
+stdinCA06_clean=$(printf '{"session_id":"sCA06","cwd":"%s","transcript_path":"%s","stop_hook_active":false}' "$cwdCA06" "$txCA06_clean")
+exitCA06_clean=$(capture_exit "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_clean")
+outCA06_clean=$(capture_stdout "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_clean")
+
+assert_eq "0" "$exitCA06_clean" "CA-06: clean turn (no meaningful tool calls) must exit 0"
+assert_eq "" "$outCA06_clean" "CA-06: clean turn (no meaningful tool calls) must emit empty stdout"
+
+txCA06_updated="$homeCA06/tx-updated.jsonl"
+cat >"$txCA06_updated" <<EOF
+{"type":"user","message":{"role":"user","content":"write and checkpoint"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Write","input":{"file_path":"$cwdCA06/app.sh","content":"x"}},{"type":"tool_use","name":"Write","input":{"file_path":"$ckptCA06","content":"updated"}}]}}
+EOF
+
+stdinCA06_updated=$(printf '{"session_id":"sCA06","cwd":"%s","transcript_path":"%s","stop_hook_active":false}' "$cwdCA06" "$txCA06_updated")
+exitCA06_updated=$(capture_exit "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_updated")
+outCA06_updated=$(capture_stdout "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_updated")
+
+assert_eq "0" "$exitCA06_updated" "CA-06: turn with checkpoint updated in-turn must exit 0"
+assert_eq "" "$outCA06_updated" "CA-06: turn with checkpoint updated in-turn must emit empty stdout"
+
+stdinCA06_active=$(printf '{"session_id":"sCA06","cwd":"%s","transcript_path":"%s","stop_hook_active":true}' "$cwdCA06" "$txCA06_stale")
+exitCA06_active=$(capture_exit "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_active")
+outCA06_active=$(capture_stdout "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_active")
+
+assert_eq "0" "$exitCA06_active" "CA-06: stop_hook_active=true must exit 0"
+assert_eq "" "$outCA06_active" "CA-06: stop_hook_active=true must fail open silently"
+
+txCA06_link="$homeCA06/tx-link.jsonl"
+ln -s "$txCA06_stale" "$txCA06_link"
+stdinCA06_link=$(printf '{"session_id":"sCA06","cwd":"%s","transcript_path":"%s","stop_hook_active":false}' "$cwdCA06" "$txCA06_link")
+exitCA06_link=$(capture_exit "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_link")
+outCA06_link=$(capture_stdout "$check_stale_checkpoint_script" "$homeCA06" "$stdinCA06_link")
+
+assert_eq "0" "$exitCA06_link" "CA-06: symlinked transcript_path must exit 0"
+assert_eq "" "$outCA06_link" "CA-06: symlinked transcript_path must fail open silently"
 
 # ==========================================================================
 # SCRATCH-LEAK. Every path this run put in $TMPDIR is on the trap's list.
