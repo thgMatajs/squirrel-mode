@@ -198,7 +198,7 @@ validate_targets_value() {
         ;;
     esac
     case "$token" in
-      claude-code | codex | cursor) ;;
+      claude-code | codex | cursor | antigravity) ;;
       # "all" is deliberately NOT in this per-token allowlist: "all"
       # combined with a specific target (e.g. "all,claude-code") is
       # contradictory - "all" already means every target, so naming one
@@ -254,7 +254,7 @@ while read -r num mcount tgt first_indented; do
     fail "rule $num's <!-- targets: ... --> marker has leading whitespace - it must start at column 1, immediately after the heading (blank lines before it are fine; spaces or tabs before '<!--' are not). Remove the indentation and re-run."
   fi
   if ! validate_targets_value "$tgt"; then
-    fail "rule $num has an unknown targets value: '$tgt' (must be 'all' or a comma-separated subset of claude-code, codex, cursor)"
+    fail "rule $num has an unknown targets value: '$tgt' (must be 'all' or a comma-separated subset of claude-code, codex, cursor, antigravity)"
   fi
 done <<RECORDS
 $heading_records
@@ -1181,7 +1181,7 @@ ported_skill_body() {
       # Claude Code and this skill both read the profile automatically;
       # Cursor does not read it, period, and has to be hand-tuned
       # separately.
-      body=$(insert_paragraph_after "$body" "This skill builds the user's personal squirrel-mode profile through a seven-question interview. Follow this procedure exactly, in every session it runs in." "This writes to \`~/.squirrel/profile.md\`. Claude Code and this skill both read that file automatically. Cursor cannot read it at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.")
+      body=$(insert_paragraph_after "$body" "This skill builds the user's personal squirrel-mode profile through a seven-question interview. Follow this procedure exactly, in every session it runs in." "This writes to \`~/.squirrel/profile.md\`. Claude Code, Codex, and Antigravity CLI (with target installed) load that file automatically. Cursor cannot read it at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.")
       # B7 (S7 review): rules/base-rules.md is a repo-relative path that
       # does not exist on a Codex install - substituted for the
       # host-appropriate equivalent, the defaults table Codex actually
@@ -1196,7 +1196,7 @@ ported_skill_body() {
       body=$(literal_replace "$body" "/squirrel:tune edits one field of the existing profile at \`~/.squirrel/profile.md\`." "This skill edits one field of the existing profile at \`~/.squirrel/profile.md\`.")
       # B6, same rationale as the init branch above: state the truth
       # without hedging instead of an unqualified "Cursor included".
-      body=$(insert_paragraph_after "$body" "This skill edits one field of the existing profile at \`~/.squirrel/profile.md\`. It never re-runs the seven-question interview." "Claude Code and this skill both read \`~/.squirrel/profile.md\` automatically, so a change made here takes effect there right away. Cursor cannot read this file at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.")
+      body=$(insert_paragraph_after "$body" "This skill edits one field of the existing profile at \`~/.squirrel/profile.md\`. It never re-runs the seven-question interview." "Claude Code, Codex, and Antigravity CLI (with target installed) load \`~/.squirrel/profile.md\` automatically, so a change made here takes effect there right away. Cursor cannot read this file at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.")
       body=$(literal_replace "$body" "\`/squirrel:init\`" "the squirrel-mode \`init\` skill")
       body=$(literal_replace "$body" "Any list \`/squirrel:tune\` shows," "Any list this skill shows,")
       # B7, same rationale as the init branch above.
@@ -1418,6 +1418,23 @@ BODY
   printf '\n'
 }
 
+write_antigravity_gemini() {
+  print_generated_banner
+  printf '\n'
+  cat <<'BODY'
+# squirrel-mode base rules (Antigravity)
+
+This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` is loaded at session startup; if it exists and was not loaded, read it and let its values override the defaults below, field by field.
+BODY
+  printf '\n'
+  print_defaults_section
+  printf '\n## Rules\n\n'
+  print_rules_scope
+  printf '\n\n'
+  print_rules_section antigravity
+  printf '\n'
+}
+
 write_cursor_mdc() {
   cat <<'FRONTMATTER'
 ---
@@ -1447,7 +1464,7 @@ BODY
 # All validation above already ran to completion before this point, so
 # every write below is backed by known-good input.
 mkdir -p "$repo_root/output-styles" "$repo_root/skills/rules" \
-  "$repo_root/targets/codex" "$repo_root/targets/cursor" \
+  "$repo_root/targets/codex" "$repo_root/targets/cursor" "$repo_root/targets/antigravity" \
   "$repo_root/targets/codex/skills/digest" "$repo_root/targets/codex/skills/plan" \
   "$repo_root/targets/codex/skills/init" "$repo_root/targets/codex/skills/tune" \
   "$repo_root/targets/cursor/commands" \
@@ -1489,11 +1506,13 @@ final_output_style="$repo_root/output-styles/squirrel-mode.md"
 final_skill="$repo_root/skills/rules/SKILL.md"
 final_codex="$repo_root/targets/codex/AGENTS.md"
 final_cursor="$repo_root/targets/cursor/squirrel-mode.mdc"
+final_antigravity="$repo_root/targets/antigravity/GEMINI.md"
 
 tmp_output_style="$repo_root/output-styles/.squirrel-mode.md.tmp.$$"
 tmp_skill="$repo_root/skills/rules/.SKILL.md.tmp.$$"
 tmp_codex="$repo_root/targets/codex/.AGENTS.md.tmp.$$"
 tmp_cursor="$repo_root/targets/cursor/.squirrel-mode.mdc.tmp.$$"
+tmp_antigravity="$repo_root/targets/antigravity/.GEMINI.md.tmp.$$"
 
 # The eight ported command artifacts (see the "Ported command artifacts"
 # section above). Every one of the twelve final_*/tmp_* paths below is now
@@ -1526,7 +1545,7 @@ cleanup_build_tmp() {
   # rm -f is a silent no-op on a path that was never created (e.g. if
   # the script failed before reaching that particular write) - safe to
   # list every one of the twelve temp paths unconditionally.
-  rm -f "$tmp_output_style" "$tmp_skill" "$tmp_codex" "$tmp_cursor" \
+  rm -f "$tmp_output_style" "$tmp_skill" "$tmp_codex" "$tmp_cursor" "$tmp_antigravity" \
     "$tmp_codex_skill_digest" "$tmp_codex_skill_plan" \
     "$tmp_codex_skill_init" "$tmp_codex_skill_tune" \
     "$tmp_cursor_command_digest" "$tmp_cursor_command_plan" \
@@ -1567,6 +1586,7 @@ write_output_style >"$tmp_output_style"
 write_skill >"$tmp_skill"
 write_codex_agents >"$tmp_codex"
 write_cursor_mdc >"$tmp_cursor"
+write_antigravity_gemini >"$tmp_antigravity"
 
 # The eight ported command artifacts - written UNCONDITIONALLY.
 # validate_source_skill already guaranteed every one of
@@ -1615,6 +1635,7 @@ write_cursor_skill plan >"$tmp_cursor_skill_plan"
 # check_no_claude_only_syntax's "disable-model-invocation ALLOWANCE".
 check_no_claude_only_syntax "$(cat "$tmp_codex")" "targets/codex/AGENTS.md"
 check_no_claude_only_syntax "$(cat "$tmp_cursor")" "targets/cursor/squirrel-mode.mdc"
+check_no_claude_only_syntax "$(cat "$tmp_antigravity")" "targets/antigravity/GEMINI.md"
 check_no_claude_only_syntax "$(cat "$tmp_codex_skill_digest")" "targets/codex/skills/digest/SKILL.md"
 check_no_claude_only_syntax "$(cat "$tmp_codex_skill_plan")" "targets/codex/skills/plan/SKILL.md"
 check_no_claude_only_syntax "$(cat "$tmp_codex_skill_init")" "targets/codex/skills/init/SKILL.md"
@@ -1656,6 +1677,7 @@ mv "$tmp_output_style" "$final_output_style"
 mv "$tmp_skill" "$final_skill"
 mv "$tmp_codex" "$final_codex"
 mv "$tmp_cursor" "$final_cursor"
+mv "$tmp_antigravity" "$final_antigravity"
 mv "$tmp_codex_skill_digest" "$final_codex_skill_digest"
 mv "$tmp_codex_skill_plan" "$final_codex_skill_plan"
 mv "$tmp_codex_skill_init" "$final_codex_skill_init"

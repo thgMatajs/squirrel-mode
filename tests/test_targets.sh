@@ -140,7 +140,7 @@ make_full_scratch() {
 # hand-edit to either one (say, deleting its disable-model-invocation
 # line, which is the whole reason it behaves as a slash command rather
 # than something Cursor fires on its own) has to fail this file.
-generated_target_rel_paths="targets/codex/AGENTS.md targets/cursor/squirrel-mode.mdc targets/codex/skills/digest/SKILL.md targets/codex/skills/plan/SKILL.md targets/codex/skills/init/SKILL.md targets/codex/skills/tune/SKILL.md targets/cursor/commands/digest.md targets/cursor/commands/plan.md targets/cursor/skills/squirrel-digest/SKILL.md targets/cursor/skills/squirrel-plan/SKILL.md"
+generated_target_rel_paths="targets/codex/AGENTS.md targets/cursor/squirrel-mode.mdc targets/antigravity/GEMINI.md targets/codex/skills/digest/SKILL.md targets/codex/skills/plan/SKILL.md targets/codex/skills/init/SKILL.md targets/codex/skills/tune/SKILL.md targets/cursor/commands/digest.md targets/cursor/commands/plan.md targets/cursor/skills/squirrel-digest/SKILL.md targets/cursor/skills/squirrel-plan/SKILL.md"
 
 # The two Cursor Agent Skills, as "<source command name>:<folder name>"
 # pairs. Cursor requires a skill's frontmatter `name` to match its parent
@@ -639,7 +639,7 @@ chmod +x "$dmi_scratch/scripts/build.sh"
 # shellcheck disable=SC2016 # same reasoning as the strip above: a
 # literal needle for grep -F, never an expression to expand here.
 dmi_remaining_calls=$(grep -c -F 'check_no_claude_only_syntax "$(cat ' "$dmi_scratch/scripts/build.sh" || true)
-assert_eq "4" "$dmi_remaining_calls" "fixture sanity: stripping the six Codex-skill and Cursor-command call sites must leave exactly four check_no_claude_only_syntax call sites (AGENTS.md, the .mdc, and the two Cursor Agent Skills)"
+assert_eq "5" "$dmi_remaining_calls" "fixture sanity: stripping the six Codex-skill and Cursor-command call sites must leave exactly five check_no_claude_only_syntax call sites (AGENTS.md, the .mdc, GEMINI.md, and the two Cursor Agent Skills)"
 
 printf '\nA sentence mentioning disable-model-invocation in ordinary prose.\n' >>"$dmi_scratch/skills/digest/SKILL.md"
 if dmi_out=$("$dmi_scratch/scripts/build.sh" 2>&1); then
@@ -2005,7 +2005,7 @@ plan_parity_table=$(extract_parity_table "$plan_doc")
 # 5 lines (header + separator + 3 target rows), or "identical" below
 # could be true for the wrong reason (nothing parsed on either side).
 other_tools_parity_line_count=$(printf '%s\n' "$other_tools_parity_table" | sed '/^$/d' | wc -l | awk '{print $1}')
-assert_eq "5" "$other_tools_parity_line_count" "parsing docs/OTHER-TOOLS.md's parity table must yield exactly 5 lines: header + separator + 3 targets (vacuous-pass guard for scenario 33)"
+assert_eq "6" "$other_tools_parity_line_count" "parsing docs/OTHER-TOOLS.md's parity table must yield exactly 6 lines: header + separator + 4 targets (vacuous-pass guard for scenario 33)"
 
 assert_eq "$other_tools_parity_table" "$readme_parity_table" "README.md's parity table must match docs/OTHER-TOOLS.md's parity table exactly, line for line"
 assert_eq "$other_tools_parity_table" "$plan_parity_table" "PLAN.md Section 3's parity table must match docs/OTHER-TOOLS.md's parity table exactly, line for line (the third copy of the same table)"

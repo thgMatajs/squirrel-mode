@@ -234,7 +234,7 @@ scratch_before=$(scratch_snapshot)
 #             editing" heading is the supersede rule's own name. Banning the word would fail on the
 #             file that teaches it. NOT CAUGHT: "fact" used as a synonym for the memory rather than
 #             for what it records.
-#           - "record" (Memory) — glossary-cost record: 32 hits across 8 in-scope files, the worst
+#           - "record" (Memory) — glossary-cost record: 33 hits across 9 in-scope files, the worst
 #             of the five, because it is a VERB in shipped product text: skills/stash/SKILL.md's
 #             frontmatter description opens "Record one durable memory", and rules/base-rules.md
 #             (plus every artifact scripts/build.sh generates from it — output-styles/,

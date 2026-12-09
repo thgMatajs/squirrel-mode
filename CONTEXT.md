@@ -15,7 +15,7 @@ The installed plugin's identifier, and therefore the command namespace (`/squirr
 _Avoid_: plugin name, package name
 
 **Target**:
-One of the three assistants squirrel-mode installs into: Claude Code, Codex, Cursor. Each target supports a different subset of the feature set.
+One of the four assistants squirrel-mode installs into: Claude Code, Codex, Cursor, Antigravity CLI. Each target supports a different subset of the feature set.
 _Avoid_: platform, host, client, IDE
 
 ### What shapes the output

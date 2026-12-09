@@ -35,3 +35,7 @@ on lifecycle hooks (the `PreToolUse` auto-approval that makes a memory write sil
 `SessionStart` injection `dig` reads its search path from), and only Claude Code has them. Porting
 them is a rewrite of the sentences that name those mechanisms, not a copy; `docs/OTHER-TOOLS.md`'s
 port table and §8 of the hoard spec both record that where a porter will find it.
+
+## Amendment (Antigravity CLI target)
+
+Antigravity CLI was added as a fourth target (`targets/antigravity/GEMINI.md`, `targets/antigravity/install.sh`, and `--format antigravity` / `--target antigravity` in `targets/codex/runtime/squirrel.py`), sharing `~/.agents/skills/` with Codex and using `~/.gemini/config/hooks.json` (`SessionStart`) for one-shot profile injection and session checkpoint continuity.

@@ -10,7 +10,7 @@ description: "Run the squirrel-mode calibration interview: seven one-at-a-time m
 
 This skill builds the user's personal squirrel-mode profile through a seven-question interview. Follow this procedure exactly, in every session it runs in.
 
-This writes to `~/.squirrel/profile.md`. Claude Code and this skill both read that file automatically. Cursor cannot read it at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
+This writes to `~/.squirrel/profile.md`. Claude Code, Codex, and Antigravity CLI (with target installed) load that file automatically. Cursor cannot read it at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
 
 ## Rules for the whole interview
 

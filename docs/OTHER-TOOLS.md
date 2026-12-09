@@ -12,6 +12,15 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
 | Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
+| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` continuity + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
+
+## Antigravity CLI install
+
+```sh
+sh targets/antigravity/install.sh          # dry-run
+sh targets/antigravity/install.sh --yes    # install GEMINI.md, hooks.json, and ~/.agents/skills/
+sh targets/antigravity/install.sh --uninstall --yes
+```
 
 ## Which commands port, and why the other three cannot
 

@@ -10,7 +10,7 @@ description: "Change one field of an existing squirrel-mode profile without repe
 
 This skill edits one field of the existing profile at `~/.squirrel/profile.md`. It never re-runs the seven-question interview.
 
-Claude Code and this skill both read `~/.squirrel/profile.md` automatically, so a change made here takes effect there right away. Cursor cannot read this file at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
+Claude Code, Codex, and Antigravity CLI (with target installed) load `~/.squirrel/profile.md` automatically, so a change made here takes effect there right away. Cursor cannot read this file at all - Cursor's rules file has to be hand-edited to match, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
 
 ## Procedure
 

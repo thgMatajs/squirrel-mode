@@ -114,6 +114,7 @@ type it.
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
 | Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
+| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` continuity + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
 
 The hoard's own files are plain markdown under `~/.squirrel/`. Codex's explicit skills search the
 global layer and only the current repository's project layer, then read selected entries. Codex
