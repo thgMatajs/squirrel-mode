@@ -471,14 +471,19 @@ pickup_output_section=$(section_between "$pickup_file" '^## Output, in this exac
 off_wins=$(first_byte_offset_in_string "$pickup_output_section" "Recent wins")
 off_doing=$(first_byte_offset_in_string "$pickup_output_section" "You were doing")
 off_next=$(first_byte_offset_in_string "$pickup_output_section" "Next action")
+off_waiting=$(first_byte_offset_in_string "$pickup_output_section" "## Waiting on")
 off_open=$(first_byte_offset_in_string "$pickup_output_section" "Open decisions")
 
-if [ "$off_wins" -lt "$off_doing" ] && [ "$off_doing" -lt "$off_next" ] && [ "$off_next" -lt "$off_open" ]; then
+if [ "$off_wins" -lt "$off_doing" ] && [ "$off_doing" -lt "$off_next" ] && [ "$off_next" -lt "$off_waiting" ] && [ "$off_waiting" -lt "$off_open" ]; then
   order_status="ascending"
 else
-  order_status="NOT ascending: wins=$off_wins doing=$off_doing next=$off_next open=$off_open"
+  order_status="NOT ascending: wins=$off_wins doing=$off_doing next=$off_next waiting=$off_waiting open=$off_open"
 fi
-assert_eq "ascending" "$order_status" "pickup's fixed-output template must present its sections in byte order: Recent wins, then You were doing, then Next action, then Open decisions"
+assert_eq "ascending" "$order_status" "pickup's fixed-output template must present its sections in byte order: Recent wins, then You were doing, then Next action, then ## Waiting on, then Open decisions"
+
+# CCR-05 / CA-05 (#12): checkpoint_max_age_days and non-deletion are documented.
+assert_contains "$pickup_body" "checkpoint_max_age_days" "CA-05: pickup must document checkpoint_max_age_days"
+assert_contains "$pickup_body" "Never delete expired checkpoints automatically during pickup" "CA-05: pickup must document that expired checkpoints are never deleted during pickup"
 
 # ==========================================================================
 # 11b. [P1] pickup reads a DIRECTORY and folds it, and folds the pre-P1

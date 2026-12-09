@@ -2542,7 +2542,7 @@ assert_contains "$hardlink_find_mutant_content" "$hardlink_pin_needle" "FAILURE 
 # shellcheck disable=SC2016 # single-quoted deliberately: the backticks
 # below are literal Markdown characters this needle searches README.md's
 # and rules/base-rules.md's own TEXT for, not command substitution.
-readme_tools_needle='`Read` and `Write` tools'
+readme_tools_needle='`Read`, `Edit`, and `Write` tools'
 readme_unenforced_needle="instruction, not enforcement"
 base_rules_content_35b=$(read_file "$repo_root/rules/base-rules.md")
 

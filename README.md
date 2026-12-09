@@ -310,7 +310,7 @@ while everything that makes this hook defensible rests on normalising one field,
 that choice rather than from something Claude Code makes impossible.
 
 `/squirrel:pickup` names the `Read` tool explicitly; the base
-rule that keeps a checkpoint current names the `Read` and `Write` tools and rules out a shell command
+rule that keeps a checkpoint current names the `Read`, `Edit`, and `Write` tools and rules out a shell command
 in as many words. Neither is worded tool-agnostically any more.
 
 **That is an instruction, not enforcement, and the difference is worth stating.** The matcher decides
