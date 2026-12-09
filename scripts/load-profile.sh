@@ -1071,6 +1071,59 @@ PRUNE_CURSOR_NAME=prune-cursor
 # that is thirty absolute paths injected into every session start.
 CHECKPOINT_LIST_MAX_FILES=$CHECKPOINT_PRUNE_KEEP_NEWEST
 
+# CHECKPOINT_MAX_AGE_DAYS_DEFAULT: default bounded age window (in days)
+# for active checkpoints listed by checkpoint_file_lines and folded by
+# /squirrel:pickup. Overridden by SQUIRREL_CHECKPOINT_MAX_AGE_DAYS or
+# the `checkpoint_max_age_days` field in ~/.squirrel/profile.md.
+CHECKPOINT_MAX_AGE_DAYS_DEFAULT=14
+
+# resolve_checkpoint_max_age_days <profile_file>: prints the active
+# max-age window in days (non-negative integer), falling back to
+# CHECKPOINT_MAX_AGE_DAYS_DEFAULT if neither SQUIRREL_CHECKPOINT_MAX_AGE_DAYS
+# nor profile.md supplies a valid integer. Pure POSIX sh; never fails.
+resolve_checkpoint_max_age_days() {
+  rcm_profile=$1
+  rcm_val=${SQUIRREL_CHECKPOINT_MAX_AGE_DAYS:-}
+  case "$rcm_val" in
+    '' | *[!0-9]*) ;;
+    *)
+      printf '%s' "$rcm_val"
+      return 0
+      ;;
+  esac
+  if [ -n "$rcm_profile" ] && [ -f "$rcm_profile" ]; then
+    while IFS= read -r rcm_line || [ -n "$rcm_line" ]; do
+      case "$rcm_line" in
+        checkpoint_max_age_days:*)
+          rcm_raw=${rcm_line#checkpoint_max_age_days:}
+          rcm_raw=${rcm_raw%"$SQUIRREL_CARRIAGE_RETURN"}
+          while :; do
+            case "$rcm_raw" in
+              ' '* | '	'*) rcm_raw=${rcm_raw#?} ;;
+              *) break ;;
+            esac
+          done
+          while :; do
+            case "$rcm_raw" in
+              *' ' | *'	') rcm_raw=${rcm_raw%?} ;;
+              *) break ;;
+            esac
+          done
+          case "$rcm_raw" in
+            '' | *[!0-9]*) ;;
+            *)
+              printf '%s' "$rcm_raw"
+              return 0
+              ;;
+          esac
+          ;;
+      esac
+    done <"$rcm_profile" 2>/dev/null || true
+  fi
+  printf '%s' "$CHECKPOINT_MAX_AGE_DAYS_DEFAULT"
+  return 0
+}
+
 # CHECKPOINT_LIST_CHUNK: the largest number of operands checkpoint_file_lines
 # will hand a single `ls` call.
 #
@@ -1968,6 +2021,14 @@ checkpoint_file_lines() {
 
     list_dir=$1
     list_token=$2
+    if [ -n "${3:-}" ]; then
+      list_max_age=$3
+    else
+      list_max_age=$(resolve_checkpoint_max_age_days "${HOME:-}/.squirrel/profile.md")
+    fi
+    case "$list_max_age" in
+      '' | *[!0-9]*) list_max_age=$CHECKPOINT_MAX_AGE_DAYS_DEFAULT ;;
+    esac
     [ -d "$list_dir" ] || exit 0
     # A NEWLINE ANYWHERE IN <slug_dir> - which means a newline in $HOME,
     # since everything below it is [A-Za-z0-9._-] by construction - and
@@ -2007,6 +2068,63 @@ checkpoint_file_lines() {
     # literal "1" is "not omitted", so no value of this variable can
     # reach the arithmetic test below and fail it.
     [ "$list_omitted" = "1" ] || list_omitted=0
+
+    # Pass 1a: exclude checkpoints older than list_max_age days (mtime
+    # strictly greater than list_max_age * 24h) without deleting them.
+    # Single depth-1 find + single awk pass; fails open (keeps all
+    # candidates, ignored_old=0) if find or awk is unavailable.
+    ignored_old=0
+    if [ -n "$list_cands" ]; then
+      old_cands=$(find "$list_dir"/. ! -name . -prune -type f -mtime "+$list_max_age" 2>/dev/null) || old_cands=""
+      if [ -n "$old_cands" ]; then
+        filtered_out=$(
+          {
+            printf '%s\n' "$old_cands"
+            printf '__SQUIRREL_OLD_END__\n'
+            printf '%s\n' "$list_cands"
+          } | LC_ALL=C awk '
+            BEGIN { phase = 0; ignored = 0 }
+            $0 == "__SQUIRREL_OLD_END__" { phase = 1; next }
+            phase == 0 {
+              if ($0 != "") {
+                sub(/^.*\//, "", $0)
+                old[$0] = 1
+              }
+              next
+            }
+            {
+              if ($0 == "") { next }
+              name = $0
+              sub(/^.*\//, "", name)
+              if (name in old) {
+                ignored++
+              } else {
+                print $0
+              }
+            }
+            END { printf "__IGNORED__=%d\n", ignored }
+          ' 2>/dev/null
+        ) || filtered_out=""
+        if [ -n "$filtered_out" ]; then
+          ignored_line=${filtered_out##*"$list_nl"}
+          case "$ignored_line" in
+            __IGNORED__=*)
+              ignored_val=${ignored_line#__IGNORED__=}
+              case "$ignored_val" in
+                '' | *[!0-9]*) ignored_old=0 ;;
+                *)
+                  ignored_old=$ignored_val
+                  case "$filtered_out" in
+                    *"$list_nl"*) list_cands=${filtered_out%"$list_nl"*} ;;
+                    *) list_cands="" ;;
+                  esac
+                  ;;
+              esac
+              ;;
+          esac
+        fi
+      fi
+    fi
 
     # Pass 1b - REDUCE the operand list until one `ls` can take it. See
     # CHECKPOINT_LIST_CHUNK above for the E2BIG failure this closes, for
@@ -2109,6 +2227,9 @@ checkpoint_file_lines() {
     set -- $list_cands
     IFS=$list_old_ifs
     set +f
+    if [ "$#" -eq 0 ] && [ "$ignored_old" -gt 0 ]; then
+      printf '(older checkpoints ignored: %s older than %s days - session %s)\n' "$ignored_old" "$list_max_age" "$list_token"
+    fi
     [ "$#" -gt 0 ] || exit 0
 
     # Pass 2. `ls` sorts the operands and nothing else - AT MOST TWICE.
@@ -2236,6 +2357,9 @@ checkpoint_file_lines() {
         printf '(more checkpoint files exist in that directory than are listed here - session %s)\n' "$list_token"
       fi
     } || true
+    if [ "$ignored_old" -gt 0 ]; then
+      printf '(older checkpoints ignored: %s older than %s days - session %s)\n' "$ignored_old" "$list_max_age" "$list_token"
+    fi
     exit 0
   ) || true
   return 0
@@ -2829,6 +2953,7 @@ Hoard search command:
 Hoard directory:
 Project checkpoint files, newest first (session
 (more checkpoint files exist in that directory than are listed here - session
+(older checkpoints ignored:
 Legacy checkpoint file:
 Resume available - run /squirrel:pickup'
 
