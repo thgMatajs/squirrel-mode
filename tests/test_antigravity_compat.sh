@@ -601,4 +601,13 @@ sh "$ag_install" --uninstall --yes >/dev/null
 assert_not_contains "$(cat "$GEMINI_CONFIG_DIR/hooks.json")" '"squirrel-mode"' "uninstall cleans v2 hooks.json even when installed runtime was downgraded to v1"
 assert_not_contains "$(cat "$settings_file")" "squirrel-checkpoint/squirrel.py" "uninstall revokes sandbox allowlist even when installed runtime was downgraded to v1"
 
+# 18. Issue #21: Antigravity installed runtime exposes hoard-reconcile and isolates Git discovery env.
+sh "$ag_install" --yes >/dev/null
+mkdir -p "$tmp/repo/subdir"
+ag_dig_runtime="$home/.agents/skills/squirrel-dig/squirrel.py"
+ag_rec_clean=$(python3 "$ag_dig_runtime" hoard-reconcile --cwd "$tmp/repo")
+ag_rec_polluted=$(GIT_DIR="$tmp/nonexistent-other.git" GIT_WORK_TREE="$tmp/nonexistent-wt" GIT_COMMON_DIR="$tmp/nonexistent-other.git" GIT_CEILING_DIRECTORIES="$tmp/repo" GIT_OBJECT_DIRECTORY="$tmp/nonexistent-obj" python3 "$ag_dig_runtime" hoard-reconcile --cwd "$tmp/repo/subdir")
+assert_contains "$ag_rec_clean" '"dry_run": true' "Issue #21: Antigravity bundled runtime supports hoard-reconcile dry-run"
+assert_eq "$(printf '%s' "$ag_rec_clean" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')" "$(printf '%s' "$ag_rec_polluted" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')" "Issue #21: Antigravity hoard-reconcile ignores ambient Git discovery env overrides"
+
 assert_report

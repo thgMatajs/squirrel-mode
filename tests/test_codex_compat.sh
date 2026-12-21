@@ -323,12 +323,15 @@ check_symlink_layer "projects parent" project
 
 unsafe_home="$tmp/unsafe-project-layer-home"
 project_slug=$(python3 - "$tmp/repo" <<'PYSLUG'
-import pathlib, subprocess, re, sys
-root=pathlib.Path(sys.argv[1]).resolve()
-raw=subprocess.run(['git','-C',str(root),'rev-parse','--git-common-dir'],check=True,text=True,stdout=subprocess.PIPE).stdout.strip()
-common=pathlib.Path(raw); common=common if common.is_absolute() else root/common
-resolved=common.resolve().parent if common.resolve().name == '.git' else common.resolve()
-print(re.sub(r'[^A-Za-z0-9._-]', '-', resolved.name)+'-'+subprocess.run(['cksum'],input=str(resolved).encode(),check=True,stdout=subprocess.PIPE).stdout.decode().split()[0])
+import os, pathlib, subprocess, re, sys
+env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+env["LC_ALL"] = "C"
+root = pathlib.Path(sys.argv[1]).resolve()
+raw = subprocess.run(['git', '-C', str(root), 'rev-parse', '--git-common-dir'], check=True, text=True, stdout=subprocess.PIPE, env=env).stdout.strip()
+common = pathlib.Path(raw); common = common if common.is_absolute() else root / common
+resolved = common.resolve().parent if common.resolve().name == '.git' else common.resolve()
+safe = re.sub(rb'[^A-Za-z0-9._-]', b'-', os.fsencode(resolved.name)).decode('ascii') or 'root'
+print(safe + '-' + subprocess.run(['cksum'], input=os.fsencode(str(resolved)), check=True, stdout=subprocess.PIPE).stdout.decode().split()[0])
 PYSLUG
 )
 mkdir -p "$unsafe_home/.squirrel/hoard/projects" "$tmp/external-project-layer"
@@ -690,6 +693,370 @@ chmod 600 "$j8_home/.squirrel/profile.md"
 assert_eq "2" "$j9_rc" "session-archive fails closed when profile.md is unreadable"
 assert_contains "$j9_err" "--max-age-days" "unreadable profile.md error suggests --max-age-days workaround"
 assert_contains "$(python3 "$runtime" session-archive --cwd "$tmp/repo" --max-age-days 14)" '"session": "live-target"' "explicit --max-age-days bypasses unreadable profile.md"
+export HOME="$home"
+
+# ==========================================================================
+# Issue #21: Canonical hoard project identity, worktrees, GIT_* isolation,
+# UTF-8/root parity, and safe copy-only hoard-reconcile.
+# ==========================================================================
+i21_home="$tmp/i21-home"
+mkdir -p "$i21_home"
+export HOME="$i21_home"
+
+# 1. Main checkout, subdir, 2 linked worktrees, symlink, same-basename second repo, non-Git, bare, submodule.
+i21_root="$tmp/i21"
+mkdir -p "$i21_root/dir1/same-app/sub/deep" "$i21_root/dir2/same-app" "$i21_root/nogit/sub" "$i21_root/wts"
+git init -q "$i21_root/dir1/same-app"
+git -C "$i21_root/dir1/same-app" config user.email tests@example.invalid
+git -C "$i21_root/dir1/same-app" config user.name "Squirrel Tests"
+printf 'one\n' >"$i21_root/dir1/same-app/f"
+git -C "$i21_root/dir1/same-app" add f
+git -C "$i21_root/dir1/same-app" commit -qm init
+git -C "$i21_root/dir1/same-app" worktree add -q -b wt-one "$i21_root/wts/wt-one"
+git -C "$i21_root/dir1/same-app" worktree add -q -b wt-two "$i21_root/wts/wt-two"
+ln -s "$i21_root/dir1/same-app" "$i21_root/sym-same-app"
+
+git init -q "$i21_root/dir2/same-app"
+git -C "$i21_root/dir2/same-app" config user.email tests@example.invalid
+git -C "$i21_root/dir2/same-app" config user.name "Squirrel Tests"
+printf 'two\n' >"$i21_root/dir2/same-app/f"
+git -C "$i21_root/dir2/same-app" add f
+git -C "$i21_root/dir2/same-app" commit -qm init
+
+git init -q --bare "$i21_root/bare-proj.git"
+mkdir -p "$i21_root/sub-origin"
+git init -q "$i21_root/sub-origin"
+git -C "$i21_root/sub-origin" config user.email tests@example.invalid
+git -C "$i21_root/sub-origin" config user.name "Squirrel Tests"
+printf 'sub\n' >"$i21_root/sub-origin/s"
+git -C "$i21_root/sub-origin" add s
+git -C "$i21_root/sub-origin" commit -qm init
+git -C "$i21_root/dir1/same-app" -c protocol.file.allow=always submodule add -q "$i21_root/sub-origin" vendor/sub
+
+# Dry-run on nonexistent hoard is strictly read-only (creates nothing under HOME/.squirrel).
+dry_empty=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app")
+assert_file_absent "$i21_home/.squirrel" "hoard-reconcile dry-run creates nothing when ~/.squirrel is absent"
+assert_contains "$dry_empty" '"dry_run": true' "hoard-reconcile defaults to dry-run"
+assert_contains "$dry_empty" '"source_preserved": true' "hoard-reconcile declares source_preserved"
+assert_contains "$dry_empty" '"via": "git-common-dir"' "Git repo resolves via git-common-dir"
+
+# Same canonical project slug across root, subdir, 2 worktrees, and symlink.
+slug_root=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["canonical"]["slug"])' "$dry_empty")
+slug_sub=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/sub/deep" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_wt1=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/wts/wt-one" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_wt2=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/wts/wt-two" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_sym=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/sym-same-app" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_other=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir2/same-app" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_nogit=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/nogit" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_nogit_sub=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/nogit/sub" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_bare=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/bare-proj.git" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slug_submod=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/vendor/sub" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+
+assert_eq "$slug_root" "$slug_sub" "Issue #21: subdir shares canonical hoard slug with repo root"
+assert_eq "$slug_root" "$slug_wt1" "Issue #21: worktree 1 shares canonical hoard slug with repo root"
+assert_eq "$slug_root" "$slug_wt2" "Issue #21: worktree 2 shares canonical hoard slug with repo root"
+assert_eq "$slug_root" "$slug_sym" "Issue #21: symlinked repo path shares canonical hoard slug"
+assert_eq "yes" "$([ "$slug_root" != "$slug_other" ] && echo yes || echo no)" "Issue #21: two repos with same basename never collide"
+assert_eq "yes" "$([ "$slug_nogit" != "$slug_nogit_sub" ] && echo yes || echo no)" "Issue #21: non-Git root and subdir resolve to distinct canonical cwd layers"
+assert_contains "$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/nogit")" '"via": "canonical-cwd"' "Issue #21: non-Git directory resolves via canonical-cwd"
+assert_eq "yes" "$([ "$slug_root" != "$slug_bare" ] && echo yes || echo no)" "Issue #21: bare repo has distinct hoard slug"
+assert_eq "yes" "$([ "$slug_root" != "$slug_submod" ] && echo yes || echo no)" "Issue #21: Git submodule has distinct hoard slug from parent repo"
+
+# Writing from wt1 is found from wt2 and root, and never leaks to same-basename dir2/same-app.
+printf 'Worktree shared rule.\n' | python3 "$runtime" memory-write --scope project --cwd "$i21_root/wts/wt-one" --title 'wt shared decision' --type decision --importance 4 --tags 'wt' --source 'test' --source-date 2026-12-21 >"$tmp/i21-write.out"
+assert_contains "$(python3 "$runtime" search --scope project --cwd "$i21_root/wts/wt-two" --query 'shared' --limit 5)" 'wt shared decision' "Issue #21: memory written in worktree 1 is found in worktree 2"
+assert_not_contains "$(python3 "$runtime" search --scope project --cwd "$i21_root/dir2/same-app" --query 'shared' --limit 5)" 'wt shared decision' "Issue #21: memory does not leak into same-basename sibling repo"
+
+# 2. Git discovery env pollution (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_CEILING_DIRECTORIES,
+#    GIT_OBJECT_DIRECTORY) does not hijack identity, checkpoints, or hoard.
+polluted_id=$(GIT_DIR="$i21_root/dir2/same-app/.git" GIT_WORK_TREE="$i21_root/dir2/same-app" GIT_COMMON_DIR="$i21_root/dir2/same-app/.git" GIT_CEILING_DIRECTORIES="$i21_root/dir1/same-app" GIT_OBJECT_DIRECTORY="$i21_root/no-such-obj" python3 "$runtime" identity --cwd "$i21_root/dir1/same-app/sub/deep")
+clean_id=$(python3 "$runtime" identity --cwd "$i21_root/dir1/same-app")
+assert_eq "$clean_id" "$polluted_id" "Issue #21: Git discovery env overrides do not hijack project_identity"
+polluted_slug=$(GIT_DIR="$i21_root/dir2/same-app/.git" GIT_WORK_TREE="$i21_root/dir2/same-app" GIT_COMMON_DIR="$i21_root/dir2/same-app/.git" GIT_CEILING_DIRECTORIES="$i21_root/dir1/same-app" GIT_OBJECT_DIRECTORY="$i21_root/no-such-obj" python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/sub/deep" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+assert_eq "$slug_root" "$polluted_slug" "Issue #21: Git discovery env overrides do not hijack hoard_project_slug"
+polluted_search=$(GIT_DIR="$i21_root/dir2/same-app/.git" GIT_WORK_TREE="$i21_root/dir2/same-app" GIT_COMMON_DIR="$i21_root/dir2/same-app/.git" GIT_CEILING_DIRECTORIES="$i21_root/dir1/same-app" GIT_OBJECT_DIRECTORY="$i21_root/no-such-obj" python3 "$runtime" search --scope project --cwd "$i21_root/dir1/same-app/sub/deep" --query 'shared' --limit 5)
+assert_contains "$polluted_search" 'wt shared decision' "Issue #21: search ignores polluted Git env vars and stays in repo 1"
+
+# 3. UTF-8 basename parity across LC_ALL=C and probed UTF-8 locale + root '/' parity with load-profile.sh.
+i21_utf8_loc=""
+if command -v locale >/dev/null 2>&1; then
+  for cand_loc in en_US.UTF-8 C.UTF-8 C.utf8 pt_BR.UTF-8; do
+    if locale -a 2>/dev/null | grep -qxF "$cand_loc"; then
+      i21_utf8_loc=$cand_loc
+      break
+    fi
+  done
+  if [ -z "$i21_utf8_loc" ]; then
+    i21_utf8_loc=$(locale -a 2>/dev/null | grep -iE '\.utf-?8$' | head -n 1) || i21_utf8_loc=""
+  fi
+fi
+[ -n "$i21_utf8_loc" ] || i21_utf8_loc="C.UTF-8"
+
+i21_utf8="$i21_root/projeto-ação"
+mkdir -p "$i21_utf8"
+git init -q "$i21_utf8"
+utf8_codex_c=$(LC_ALL=C python3 "$runtime" hoard-reconcile --cwd "$i21_utf8" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+utf8_codex_u=$(LC_ALL="$i21_utf8_loc" python3 "$runtime" hoard-reconcile --cwd "$i21_utf8" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+utf8_claude_c=$(printf '{"session_id":"s-u","cwd":"%s","source":"startup"}' "$i21_utf8" | LC_ALL=C HOME="$i21_home" sh "$repo_root/scripts/load-profile.sh" | python3 -c 'import json,pathlib,sys; ctx=json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]; print(pathlib.Path([l.split(": ",1)[1] for l in ctx.splitlines() if l.startswith("Project checkpoint directory: ")][0]).name)')
+utf8_claude_u=$(printf '{"session_id":"s-u","cwd":"%s","source":"startup"}' "$i21_utf8" | LC_ALL="$i21_utf8_loc" HOME="$i21_home" sh "$repo_root/scripts/load-profile.sh" | python3 -c 'import json,pathlib,sys; ctx=json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]; print(pathlib.Path([l.split(": ",1)[1] for l in ctx.splitlines() if l.startswith("Project checkpoint directory: ")][0]).name)')
+assert_eq "$utf8_codex_c" "$utf8_codex_u" "Issue #21: UTF-8 hoard slug is invariant across LC_ALL=C and $i21_utf8_loc"
+assert_eq "$utf8_claude_c" "$utf8_codex_c" "Issue #21: UTF-8 hoard slug matches Claude load-profile.sh under LC_ALL=C"
+assert_eq "$utf8_claude_u" "$utf8_codex_c" "Issue #21: UTF-8 hoard slug matches Claude load-profile.sh under $i21_utf8_loc"
+slash_codex=$(python3 "$runtime" hoard-reconcile --cwd "/" | python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical"]["slug"])')
+slash_claude=$(printf '{"session_id":"s-r","cwd":"/","source":"startup"}' | HOME="$i21_home" sh "$repo_root/scripts/load-profile.sh" | python3 -c 'import json,pathlib,sys; ctx=json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]; print(pathlib.Path([l.split(": ",1)[1] for l in ctx.splitlines() if l.startswith("Project checkpoint directory: ")][0]).name)')
+assert_eq "$slash_claude" "$slash_codex" "Issue #21: root '/' slug matches Claude load-profile.sh"
+assert_contains "$slash_codex" "root-" "Issue #21: root '/' slug uses root- prefix"
+
+# 4. hoard-reconcile: legacy discovery (worktree, subdir, UTF-8 char-wise), dry-run, copy-only --yes,
+#    idempotency, conflict preservation (no-clobber), and sibling-repo isolation.
+wt1_canon=$(cd "$i21_root/wts/wt-one" && pwd -P)
+sub_canon=$(cd "$i21_root/dir1/same-app/sub" && pwd -P)
+wt1_legacy_slug=$(printf '%s' "$wt1_canon" | cksum | awk -v base="$(basename "$wt1_canon")" '{print base "-" $1}')
+sub_legacy_slug=$(printf '%s' "$sub_canon" | cksum | awk -v base="$(basename "$sub_canon")" '{print base "-" $1}')
+
+mkdir -p "$i21_home/.squirrel/hoard/projects/$wt1_legacy_slug" "$i21_home/.squirrel/hoard/projects/$sub_legacy_slug" "$i21_home/.squirrel/hoard/projects/$slug_other"
+cat >"$i21_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260801T000000Z-from-wt.md" <<'EOF'
+---
+type: decision
+importance: 4
+tags: legacy, worktree
+created: 20260801T000000Z
+last_used: 20260801T000000Z
+uses: 0
+status: active
+superseded_by:
+title: legacy worktree memory
+---
+Recorded before worktree unification.
+EOF
+cat >"$i21_home/.squirrel/hoard/projects/$sub_legacy_slug/20260802T000000Z-from-sub.md" <<'EOF'
+---
+type: reference
+importance: 3
+tags: legacy, subdir
+created: 20260802T000000Z
+last_used: 20260802T000000Z
+uses: 0
+status: active
+superseded_by:
+title: legacy subdir memory
+---
+Recorded inside a subdirectory.
+EOF
+cat >"$i21_home/.squirrel/hoard/projects/$slug_other/20260803T000000Z-other-repo.md" <<'EOF'
+---
+type: decision
+importance: 5
+tags: other
+created: 20260803T000000Z
+last_used: 20260803T000000Z
+uses: 0
+status: active
+superseded_by:
+title: other same-basename repo memory
+---
+Belongs strictly to dir2/same-app.
+EOF
+# Seed a conflicting file with the same filename in canonical dest and wt1 legacy dir.
+cat >"$i21_home/.squirrel/hoard/projects/$slug_root/20260804T000000Z-conflict.md" <<'EOF'
+---
+type: decision
+importance: 4
+tags: conflict
+created: 20260804T000000Z
+last_used: 20260804T000000Z
+uses: 0
+status: active
+superseded_by:
+title: canonical conflict version
+---
+Canonical body must survive.
+EOF
+cat >"$i21_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260804T000000Z-conflict.md" <<'EOF'
+---
+type: decision
+importance: 4
+tags: conflict
+created: 20260804T000000Z
+last_used: 20260804T000000Z
+uses: 0
+status: active
+superseded_by:
+title: legacy conflict version
+---
+Legacy body must not clobber canonical.
+EOF
+
+# Normal search excludes legacy dirs before reconciliation (canonical scope precedes retrieval).
+pre_search=$(python3 "$runtime" search --scope project --cwd "$i21_root/dir1/same-app/sub/deep" --query 'legacy' --limit 10)
+assert_not_contains "$pre_search" 'legacy worktree memory' "Issue #21: normal search does not silently merge legacy worktree dir"
+assert_not_contains "$pre_search" 'legacy subdir memory' "Issue #21: normal search does not silently merge legacy subdir dir"
+
+# Dry-run discovers wt1 + ancestor subdir, excludes dir2/same-app, mutates nothing.
+rec_dry=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/sub/deep")
+assert_contains "$rec_dry" "$wt1_legacy_slug" "Issue #21: dry-run discovers linked worktree legacy slug"
+assert_contains "$rec_dry" "$sub_legacy_slug" "Issue #21: dry-run discovers ancestor subdir legacy slug"
+assert_not_contains "$rec_dry" "$slug_other" "Issue #21: dry-run never discovers unrelated same-basename repo"
+assert_contains "$rec_dry" '"id": "20260804T000000Z-conflict"' "Issue #21: dry-run reports filename conflict"
+assert_file_absent "$i21_home/.squirrel/hoard/projects/$slug_root/20260801T000000Z-from-wt.md" "Issue #21: dry-run does not copy worktree memory"
+
+# Real run (--yes): copies non-conflicting memories, preserves sources, preserves canonical on conflict.
+rec_yes=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/sub/deep" --yes)
+assert_contains "$rec_yes" '"dry_run": false' "Issue #21: --yes executes reconciliation"
+assert_file_exists "$i21_home/.squirrel/hoard/projects/$slug_root/20260801T000000Z-from-wt.md" "Issue #21: --yes copies worktree legacy memory into canonical layer"
+assert_file_exists "$i21_home/.squirrel/hoard/projects/$slug_root/20260802T000000Z-from-sub.md" "Issue #21: --yes copies subdir legacy memory into canonical layer"
+assert_file_exists "$i21_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260801T000000Z-from-wt.md" "Issue #21: --yes preserves legacy worktree source file intact"
+assert_file_exists "$i21_home/.squirrel/hoard/projects/$sub_legacy_slug/20260802T000000Z-from-sub.md" "Issue #21: --yes preserves legacy subdir source file intact"
+assert_contains "$(cat "$i21_home/.squirrel/hoard/projects/$slug_root/20260804T000000Z-conflict.md")" "Canonical body must survive." "Issue #21: --yes never clobbers conflicting canonical file"
+assert_file_absent "$i21_home/.squirrel/hoard/projects/$slug_root/20260803T000000Z-other-repo.md" "Issue #21: --yes never copies from unrelated same-basename repo"
+
+# Reconciled memories are searchable in both Codex helper and Claude hoard-search.sh.
+post_search=$(python3 "$runtime" search --scope project --cwd "$i21_root/wts/wt-two" --query 'legacy' --limit 10)
+assert_contains "$post_search" 'legacy worktree memory' "Issue #21: reconciled worktree memory is searchable from wt2"
+assert_contains "$post_search" 'legacy subdir memory' "Issue #21: reconciled subdir memory is searchable from wt2"
+claude_post=$(HOME="$i21_home" sh "$repo_root/scripts/hoard-search.sh" --slug "$slug_root" -- legacy)
+assert_contains "$claude_post" 'legacy worktree memory' "Issue #21: Claude hoard-search.sh reads reconciled memories"
+
+# Idempotency: second --yes copies nothing and marks previously copied files identical.
+rec_again=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app/sub/deep" --yes)
+assert_contains "$rec_again" '"copied": []' "Issue #21: repeated hoard-reconcile --yes is idempotent"
+assert_contains "$rec_again" '"id": "20260801T000000Z-from-wt"' "Issue #21: repeated run classifies identical memories"
+
+# Legacy UTF-8 char-wise slug is discovered and reconciled cleanly.
+utf8_canon=$(cd "$i21_utf8" && pwd -P)
+utf8_crc=$(printf '%s' "$utf8_canon" | cksum | awk '{print $1}')
+utf8_legacy_char="projeto-a--o-$utf8_crc"
+mkdir -p "$i21_home/.squirrel/hoard/projects/$utf8_legacy_char"
+cat >"$i21_home/.squirrel/hoard/projects/$utf8_legacy_char/20260805T000000Z-utf8-mem.md" <<'EOF'
+---
+type: reference
+importance: 3
+tags: utf8
+created: 20260805T000000Z
+last_used: 20260805T000000Z
+uses: 0
+status: active
+superseded_by:
+title: legacy utf8 memory
+---
+Stored under char-wise UTF-8 slug.
+EOF
+rec_utf8=$(python3 "$runtime" hoard-reconcile --cwd "$i21_utf8" --yes)
+assert_contains "$rec_utf8" '"reason": "legacy-utf8-locale"' "Issue #21: discovers pre-LC_ALL=C UTF-8 legacy slug"
+assert_file_exists "$i21_home/.squirrel/hoard/projects/$utf8_codex_c/20260805T000000Z-utf8-mem.md" "Issue #21: copies legacy UTF-8 memory into canonical byte-wise slug"
+
+# 5. Security guards: refuse symlink dir, hard-linked .md, and pending .codex-supersession.json.
+sec_home="$tmp/i21-sec-home"
+mkdir -p "$sec_home/.squirrel/hoard/projects" "$tmp/i21-ext"
+export HOME="$sec_home"
+ln -s "$tmp/i21-ext" "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-sec.out" 2>&1; then sec_res=unexpected; else sec_res=$(cat "$tmp/i21-sec.out"); fi
+assert_contains "$sec_res" "refusing symlink directory" "Issue #21: hoard-reconcile refuses symlinked legacy directory"
+rm -f "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug"
+
+mkdir -p "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug"
+printf 'hardlinked\n' >"$tmp/i21-ext/hl.md"
+ln "$tmp/i21-ext/hl.md" "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260806T000000Z-hl.md"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-hl.out" 2>&1; then hl_res=unexpected; else hl_res=$(cat "$tmp/i21-hl.out"); fi
+assert_contains "$hl_res" "refusing hard-linked file" "Issue #21: hoard-reconcile refuses hard-linked memory file"
+assert_file_absent "$sec_home/.squirrel/hoard/projects/$slug_root" "Issue #21: failed pre-validation leaves canonical dir untouched"
+rm -f "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260806T000000Z-hl.md"
+
+printf '{}\n' >"$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/.codex-supersession.json"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-jrn.out" 2>&1; then jrn_res=unexpected; else jrn_res=$(cat "$tmp/i21-jrn.out"); fi
+assert_contains "$jrn_res" "pending supersession journal" "Issue #21: hoard-reconcile refuses layer with pending supersession journal"
+rm -f "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/.codex-supersession.json"
+
+# Symlinked .md file inside legacy dir and symlinked dest_dir are refused with zero writes.
+printf 'target\n' >"$tmp/i21-ext/sym.md"
+ln -s "$tmp/i21-ext/sym.md" "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260807T000000Z-sym.md"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-symf.out" 2>&1; then symf_res=unexpected; else symf_res=$(cat "$tmp/i21-symf.out"); fi
+assert_contains "$symf_res" "refusing non-regular file or symlink" "Issue #21: hoard-reconcile refuses symlinked .md file"
+rm -f "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260807T000000Z-sym.md"
+
+ln -s "$tmp/i21-ext" "$sec_home/.squirrel/hoard/projects/$slug_root"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-sdest.out" 2>&1; then sdest_res=unexpected; else sdest_res=$(cat "$tmp/i21-sdest.out"); fi
+assert_contains "$sdest_res" "refusing symlink directory" "Issue #21: hoard-reconcile refuses symlinked canonical dest_dir"
+rm -f "$sec_home/.squirrel/hoard/projects/$slug_root"
+
+# Oversized .md file (> 1 MiB) is refused cleanly before any write.
+python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(b"a" * (1024 * 1024 + 10))' "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260808T000000Z-big.md"
+if python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" --yes >"$tmp/i21-big.out" 2>&1; then big_res=unexpected; else big_res=$(cat "$tmp/i21-big.out"); fi
+assert_contains "$big_res" "exceeds 1048576 bytes" "Issue #21: hoard-reconcile refuses oversized .md file"
+rm -f "$sec_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260808T000000Z-big.md"
+
+# 6. Additional coverage (F6/F9/F10): trailing-space worktree, non-canonical-cwd, legacy x legacy
+#    conflict, global file truncation cap (501 files), and fail-closed when git is missing.
+edge_home="$tmp/i21-edge-home"
+mkdir -p "$edge_home/.squirrel/hoard/projects"
+export HOME="$edge_home"
+
+wt_sp="$i21_root/wts/wt space "
+git -C "$i21_root/dir1/same-app" worktree add -q -b wt-space "$wt_sp"
+wt_sp_canon=$(cd "$wt_sp" && pwd -P)
+wt_sp_slug=$(python3 - "$wt_sp_canon" <<'PYSP'
+import os, pathlib, re, subprocess, sys
+p = sys.argv[1]
+safe = re.sub(rb"[^A-Za-z0-9._-]", b"-", os.fsencode(pathlib.Path(p).name)).decode("ascii") or "root"
+crc = subprocess.run(["cksum"], input=os.fsencode(p), check=True, stdout=subprocess.PIPE).stdout.decode("ascii").split()[0]
+print(f"{safe}-{crc}")
+PYSP
+)
+mkdir -p "$edge_home/.squirrel/hoard/projects/$wt_sp_slug"
+printf '%s\n' '---' 'type: reference' 'importance: 3' 'tags: sp' 'created: 20260809T000000Z' 'last_used: 20260809T000000Z' 'uses: 0' 'status: active' 'superseded_by:' 'title: trailing space wt' '---' 'Space worktree body.' >"$edge_home/.squirrel/hoard/projects/$wt_sp_slug/20260809T000000Z-space.md"
+
+# Non-canonical symlinked cwd discovery + legacy x legacy conflict between wt1 and wt2.
+sym_raw_abs=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$i21_root/sym-same-app")
+sym_legacy_slug=$(python3 - "$sym_raw_abs" <<'PYSYM'
+import os, pathlib, re, subprocess, sys
+p = sys.argv[1]
+safe = re.sub(rb"[^A-Za-z0-9._-]", b"-", os.fsencode(pathlib.Path(p).name)).decode("ascii") or "root"
+crc = subprocess.run(["cksum"], input=os.fsencode(p), check=True, stdout=subprocess.PIPE).stdout.decode("ascii").split()[0]
+print(f"{safe}-{crc}")
+PYSYM
+)
+wt2_canon=$(cd "$i21_root/wts/wt-two" && pwd -P)
+wt2_legacy_slug=$(printf '%s' "$wt2_canon" | cksum | awk -v base="$(basename "$wt2_canon")" '{print base "-" $1}')
+mkdir -p "$edge_home/.squirrel/hoard/projects/$sym_legacy_slug" "$edge_home/.squirrel/hoard/projects/$wt1_legacy_slug" "$edge_home/.squirrel/hoard/projects/$wt2_legacy_slug"
+printf '%s\n' '---' 'type: reference' 'importance: 3' 'tags: sym' 'created: 20260810T000000Z' 'last_used: 20260810T000000Z' 'uses: 0' 'status: active' 'superseded_by:' 'title: symlink cwd legacy' '---' 'From symlinked cwd.' >"$edge_home/.squirrel/hoard/projects/$sym_legacy_slug/20260810T000000Z-symcwd.md"
+printf '%s\n' '---' 'type: decision' 'importance: 3' 'tags: dup' 'created: 20260811T000000Z' 'last_used: 20260811T000000Z' 'uses: 0' 'status: active' 'superseded_by:' 'title: dup v1' '---' 'Version one.' >"$edge_home/.squirrel/hoard/projects/$wt1_legacy_slug/20260811T000000Z-dup.md"
+printf '%s\n' '---' 'type: decision' 'importance: 3' 'tags: dup' 'created: 20260811T000000Z' 'last_used: 20260811T000000Z' 'uses: 0' 'status: active' 'superseded_by:' 'title: dup v2' '---' 'Version two.' >"$edge_home/.squirrel/hoard/projects/$wt2_legacy_slug/20260811T000000Z-dup.md"
+
+edge_dry=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/sym-same-app")
+assert_contains "$edge_dry" "$wt_sp_slug" "Issue #21: porcelain -z discovers linked worktree with trailing space"
+assert_contains "$edge_dry" '"reason": "non-canonical-cwd"' "Issue #21: discovers non-canonical symlinked cwd legacy slug"
+assert_contains "$edge_dry" '"conflict_scope": "legacy-candidate"' "Issue #21: dry-run classifies legacy x legacy collision distinctly"
+edge_yes=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/sym-same-app" --yes)
+assert_file_exists "$edge_home/.squirrel/hoard/projects/$slug_root/20260809T000000Z-space.md" "Issue #21: copies memory from trailing-space worktree"
+assert_file_exists "$edge_home/.squirrel/hoard/projects/$slug_root/20260810T000000Z-symcwd.md" "Issue #21: copies memory from non-canonical symlinked cwd"
+assert_contains "$edge_yes" '"id": "20260811T000000Z-dup"' "Issue #21: --yes reports legacy x legacy conflict without clobbering"
+
+# Truncation cap: > 500 .md files across legacy candidates sets truncated=true without OOM.
+trunc_home="$tmp/i21-trunc-home"
+mkdir -p "$trunc_home/.squirrel/hoard/projects/$wt1_legacy_slug"
+export HOME="$trunc_home"
+python3 - "$trunc_home/.squirrel/hoard/projects/$wt1_legacy_slug" <<'PYTRUNC'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1])
+for i in range(505):
+    (d / f"20260812T000000Z-m{i:04d}.md").write_text(f"---\ntitle: m{i}\n---\nbody\n", encoding="utf-8")
+PYTRUNC
+trunc_dry=$(python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app")
+assert_contains "$trunc_dry" '"truncated": true' "Issue #21: hoard-reconcile bounds scan and reports truncated=true past 500 files"
+
+# Fail-closed exit 2 when git is missing from PATH.
+nogit_bin="$tmp/i21-nogit-bin"
+mkdir -p "$nogit_bin"
+for t in python3 cksum; do
+  tp=$(command -v "$t" 2>/dev/null || true)
+  [ -n "$tp" ] && ln -s "$tp" "$nogit_bin/$t"
+done
+if PATH="$nogit_bin" python3 "$runtime" hoard-reconcile --cwd "$i21_root/dir1/same-app" >"$tmp/i21-nogit.out" 2>&1; then
+  nogit_rc=0
+else
+  nogit_rc=$?
+fi
+assert_eq "2" "$nogit_rc" "Issue #21: squirrel.py fails closed (exit 2) when git is absent from PATH"
 export HOME="$home"
 
 assert_report

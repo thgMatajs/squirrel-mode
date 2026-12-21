@@ -97,8 +97,11 @@ default; pass `--yes` to move).
   `squirrel-checkpoint` and `squirrel-pickup` skills use a bundled helper to find the same local
   checkpoint across a Git repository's root, subdirectories, and linked worktrees. Non-Git projects
   use their canonical directory. Missing or stale state is reported; chat history is never used to
-  fabricate a checkpoint. Project hoard memories retain the older basename+cksum path convention;
-  old worktree-specific hoard directories are not merged automatically.
+  fabricate a checkpoint. Project hoard memories use the shared canonical-root `basename+cksum`
+  slug across root, subdirectories, and linked worktrees; older worktree- or subdirectory-specific
+  hoard directories are never merged silently and can be discovered and copied explicitly with
+  `squirrel.py hoard-reconcile --cwd "$PWD"` (dry-run by default; pass `--yes` to copy without
+  deleting the source).
 - **The off switch.** No `/squirrel:off`, no `/squirrel:on`, no session-scoped suppression. See
   "Turning the rules off" below for what Codex has instead.
 - **The calibration interview's automatic follow-through.** `init` and `tune` both run as skills, but
@@ -107,11 +110,15 @@ default; pass `--yes` to move).
 - **Automatic hoard injection.** Codex does not inject memories into prompts. Explicit
   `squirrel-stash` and `squirrel-dig` skills can write and search the shared Markdown hoard, with
   global and current-project layers kept separate. They require Python 3.8 or newer, the standard
-  library, and `git` plus `cksum` on PATH; they do not claim auto-approval. Project lookup uses only
-  the canonical-root basename+cksum directory Claude already uses. Older subdirectory- or
-  worktree-specific hoard directories are not discovered or merged. Reads do not update usage
-  metadata. `flock` coordinates Codex helper processes only, not Claude Code or other writers; a
-  journal lets the next helper read/search/write recover an interrupted supersession.
+  library, and `git` plus `cksum` on PATH; they do not claim auto-approval. Project lookup uses the
+  canonical repository-root `basename+cksum` directory shared with Claude Code (falling back to
+  canonical `cwd` outside Git), so root, subdirectories, and linked worktrees resolve to one layer
+  and canonical scope resolution always precedes retrieval. Older subdirectory- or
+  worktree-specific hoard directories are never merged silently; inspect them in read-only dry-run
+  mode with `python3 ~/.agents/skills/squirrel-dig/squirrel.py hoard-reconcile --cwd "$PWD"` and
+  pass `--yes` to copy non-conflicting memories while keeping the source intact. Reads do not
+  update usage metadata. `flock` coordinates Codex helper processes only, not Claude Code or other
+  writers; a journal lets the next helper read/search/write recover an interrupted supersession.
 - **A hard block against starting calibration unprompted.** Claude Code's `disable-model-invocation:
   true` is a harness-level guarantee: the model cannot invoke `init` or `tune` on its own, full stop.
   Codex has no equivalent field. Each skill's description says, in prose, never to run unprompted —

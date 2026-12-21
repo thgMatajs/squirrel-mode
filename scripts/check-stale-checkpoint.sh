@@ -212,7 +212,7 @@ compute_hash() {
 resolve_project_root() {
   rpr_cwd=$1
   if [ -n "$rpr_cwd" ] && [ -d "$rpr_cwd" ] && command -v git >/dev/null 2>&1; then
-    if rpr_common=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; git -C "$rpr_cwd" rev-parse --git-common-dir 2>/dev/null) && [ -n "$rpr_common" ]; then
+    if rpr_common=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_NAMESPACE; git -C "$rpr_cwd" rev-parse --git-common-dir 2>/dev/null) && [ -n "$rpr_common" ]; then
       case "$rpr_common" in
         /*) ;;
         *) rpr_common="$rpr_cwd/$rpr_common" ;;
@@ -253,9 +253,13 @@ resolve_project_root() {
 project_slug() {
   cwd_in=$1
   root=$(resolve_project_root "$cwd_in") || root="$cwd_in"
-  base=$(basename "$root" 2>/dev/null) || base=""
+  if [ "$root" = "/" ]; then
+    base="root"
+  else
+    base=$(basename "$root" 2>/dev/null) || base=""
+  fi
   [ -n "$base" ] || base="root"
-  safe_base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._-' '-')
+  safe_base=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')
   [ -n "$safe_base" ] || safe_base="root"
   hash=$(compute_hash "$root")
   [ -n "$hash" ] || hash="0"

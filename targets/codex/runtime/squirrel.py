@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -23,7 +24,21 @@ import time
 DEFAULT_MAX_AGE_DAYS = 14
 MAX_SESSION_SCAN_FILES = 500
 MAX_SESSION_SCAN_ENTRIES = 5000
+MAX_HOARD_RECONCILE_FILES = 500
+MAX_HOARD_RECONCILE_ENTRIES = 5000
+MAX_HOARD_FILE_BYTES = 1024 * 1024
 MAX_TRANSCRIPT_SCAN_BYTES = 16 * 1024 * 1024
+_GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_NAMESPACE",
+)
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _SESSION_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.md")
 
@@ -43,60 +58,103 @@ def canonical(path: Path) -> Path:
         fail(f"cannot resolve project path {path}: {exc}")
 
 
+def _clean_git_env() -> dict[str, str]:
+    """Build a Git subprocess environment isolated from ambient repo overrides."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _sanitize_hoard_basename_bytes(resolved: str) -> str:
+    """Sanitize a path's basename byte-wise to match `LC_ALL=C tr -c 'A-Za-z0-9._-' '-'`."""
+    if resolved == "/":
+        return "root"
+    name = Path(resolved).name
+    if not name:
+        return "root"
+    safe = re.sub(rb"[^A-Za-z0-9._-]", b"-", os.fsencode(name)).decode("ascii")
+    return safe or "root"
+
+
+def _sanitize_hoard_basename_chars(resolved: str) -> str:
+    """Legacy char-wise basename sanitization (used only for discovering legacy UTF-8 slugs)."""
+    if resolved == "/":
+        return "root"
+    name = Path(resolved).name
+    if not name:
+        return "root"
+    return re.sub(r"[^A-Za-z0-9._-]", "-", name) or "root"
+
+
+def _cksum_path(resolved: str) -> str:
+    try:
+        checksum = subprocess.run(
+            ["cksum"], input=os.fsencode(resolved), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        fail(f"cannot compute hoard project slug with cksum: {exc}")
+    return checksum.decode("ascii").split()[0]
+
+
+def _hoard_slug_for_path(resolved: str) -> str:
+    return f"{_sanitize_hoard_basename_bytes(resolved)}-{_cksum_path(resolved)}"
+
+
 def project_identity(cwd: Path) -> tuple[str, str]:
     root = canonical(cwd)
     try:
-        raw = subprocess.run(
+        raw_bytes = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={**os.environ, "LC_ALL": "C"},
-        ).stdout.strip()
-        common = Path(raw)
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_clean_git_env(),
+        ).stdout.rstrip(b"\r\n")
+        common = Path(os.fsdecode(raw_bytes))
         if not common.is_absolute():
             common = root / common
         identity = str(canonical(common))
     except OSError as exc:
         fail(f"cannot run git to identify project: {exc}")
     except subprocess.CalledProcessError as exc:
-        message = (exc.stderr or "").lower()
+        message = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
         if "not a git repository" in message or "not a git work tree" in message:
             identity = str(root)
         else:
             fail(f"git could not identify project ({exc.returncode}): {message.strip() or 'unknown error'}")
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    digest = hashlib.sha256(os.fsencode(identity)).hexdigest()[:20]
     basename = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(identity).name).strip("-.") or "project"
     slug = f"{basename[:48]}-{digest}"
     return identity, slug
 
 
-def legacy_hoard_slug(cwd: Path) -> str:
-    """Use Claude's slug format with canonical repository-root identity."""
+def _resolve_hoard_project_root(cwd: Path) -> tuple[Path, str, str]:
+    """Resolve canonical hoard project root: Git common-dir root or canonical non-Git cwd."""
     root = canonical(cwd)
     try:
-        raw = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-                             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
-        common = Path(raw)
+        raw_bytes = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_clean_git_env(),
+        ).stdout.rstrip(b"\r\n")
+        common = Path(os.fsdecode(raw_bytes))
         if not common.is_absolute():
             common = root / common
         common = canonical(common)
         resolved = str(common.parent if common.name == ".git" else common)
+        return root, resolved, "git-common-dir"
     except OSError as exc:
-        fail(f"cannot run git to identify legacy hoard layer: {exc}")
+        fail(f"cannot run git to identify hoard project layer: {exc}")
     except subprocess.CalledProcessError as exc:
-        message = (exc.stderr or "").lower()
+        message = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
         if "not a git repository" in message or "not a git work tree" in message:
-            resolved = str(root)
-        else:
-            fail(f"git could not identify legacy hoard layer ({exc.returncode}): {message.strip() or 'unknown error'}")
-    base = re.sub(r"[^A-Za-z0-9._-]", "-", Path(resolved).name) or "root"
-    try:
-        checksum = subprocess.run(["cksum"], input=resolved.encode(), stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, check=True).stdout
-    except (OSError, subprocess.CalledProcessError) as exc:
-        fail(f"cannot compute legacy Claude hoard slug with cksum: {exc}")
-    crc = checksum.decode("ascii").split()[0]
-    return f"{base}-{crc}"
+            return root, str(root), "canonical-cwd"
+        fail(f"git could not identify hoard project layer ({exc.returncode}): {message.strip() or 'unknown error'}")
+
+
+def hoard_project_slug(cwd: Path) -> str:
+    """Canonical hoard project slug shared across Claude Code, Codex, and Antigravity."""
+    _root, resolved, _via = _resolve_hoard_project_root(cwd)
+    return _hoard_slug_for_path(resolved)
 
 
 def home() -> Path:
@@ -155,7 +213,7 @@ def safe_file(path: Path, missing_ok: bool = False) -> os.stat_result | None:
         if missing_ok:
             return None
         fail(f"file does not exist: {path}")
-    if path.is_symlink() or not path.is_file():
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         fail(f"refusing non-regular file or symlink: {path}")
     if st.st_nlink != 1:
         fail(f"refusing hard-linked file: {path}")
@@ -185,7 +243,7 @@ def _fsync_dir(directory: Path) -> None:
 
 def _open_safe_readonly(path: Path) -> tuple[int, os.stat_result]:
     """Open a regular, non-symlink, single-link file safely with a single fd (no TOCTOU)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
@@ -1380,17 +1438,19 @@ def configure_hooks(args) -> None:
                       "trust_required": args.command == "hooks-enable"}))
 
 
-def hoard_root() -> Path:
+def hoard_root(create: bool = True) -> Path:
     root = home() / ".squirrel"
     hoard = root / "hoard"
-    safe_owned_tree(hoard, create=True)
+    safe_owned_tree(hoard, create=create)
     return hoard
 
 
 def project_layer(cwd: Path) -> tuple[str, Path]:
-    # Hoard compatibility follows the established exact-cwd slug. Checkpoints
-    # use the repository identity so worktrees share one resume record.
-    slug = legacy_hoard_slug(cwd)
+    # Canonical project hoard layer: resolves the Git repository root via
+    # --git-common-dir (or canonical cwd outside Git) and uses the shared
+    # basename+cksum slug so Claude Code, Codex, and Antigravity share one
+    # layer across root, subdirectories, and linked worktrees.
+    slug = hoard_project_slug(cwd)
     return slug, hoard_root() / "projects" / slug
 
 
@@ -1611,6 +1671,388 @@ def memory_read(args) -> None:
     print(json.dumps({"id": args.id, "title": meta.get("title", ""), "type": meta.get("type", "reference"),
                       "body": body, "path": str(path)}, ensure_ascii=False))
 
+
+def _read_safe_bytes(path: Path, max_bytes: int = MAX_HOARD_FILE_BYTES) -> bytes:
+    """Validate and read a bounded regular, non-symlink, single-link file via a single fd."""
+    safe_file(path)
+    fd, st = _open_safe_readonly(path)
+    try:
+        if st.st_size > max_bytes:
+            fail(f"file exceeds {max_bytes} bytes: {path}")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                fail(f"file exceeds {max_bytes} bytes: {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _discover_legacy_hoard_specs(
+    raw_cwd: Path,
+    canonical_cwd: Path,
+    canonical_root: str,
+    resolved_via: str,
+    canonical_slug: str,
+) -> list[tuple[str, str, str]]:
+    """Build deterministic legacy hoard slug candidates without scanning projects/ by basename."""
+    seen: set[str] = {canonical_slug}
+    specs: list[tuple[str, str, str]] = []
+    candidate_paths: list[tuple[str, str]] = []
+
+    def add_slug(slug: str, origin: str, reason: str) -> None:
+        if slug and slug not in seen:
+            seen.add(slug)
+            specs.append((slug, origin, reason))
+
+    def add_path(path_str: str, reason: str) -> None:
+        candidate_paths.append((path_str, reason))
+        add_slug(_hoard_slug_for_path(path_str), path_str, reason)
+
+    raw_abs = os.path.abspath(os.path.expanduser(str(raw_cwd)))
+    if raw_abs != str(canonical_cwd) and raw_abs != canonical_root:
+        add_path(raw_abs, "non-canonical-cwd")
+
+    if str(canonical_cwd) != canonical_root:
+        add_path(str(canonical_cwd), "cwd")
+
+    root_path = Path(canonical_root)
+    if resolved_via == "git-common-dir":
+        parent = canonical_cwd.parent
+        while parent != root_path and parent != parent.parent and root_path in parent.parents:
+            add_path(str(parent), "ancestor-subdir")
+            parent = parent.parent
+
+        try:
+            wt_bytes = subprocess.run(
+                ["git", "-C", canonical_root, "worktree", "list", "--porcelain", "-z"],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=_clean_git_env(),
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            wt_bytes = b""
+        for entry in wt_bytes.split(b"\x00"):
+            if not entry.startswith(b"worktree "):
+                continue
+            wt_raw = os.fsdecode(entry[len(b"worktree "):])
+            if not wt_raw:
+                continue
+            if wt_raw != canonical_root:
+                add_path(wt_raw, "linked-worktree")
+            wt_path = Path(wt_raw)
+            if wt_path.exists():
+                try:
+                    wt_canon = str(canonical(wt_path))
+                except StateError:
+                    wt_canon = wt_raw
+                if wt_canon != wt_raw and wt_canon != canonical_root:
+                    add_path(wt_canon, "linked-worktree")
+
+    # Legacy locale/root-dir variants (char-wise UTF-8 sanitization and pre-fix '/' -> '--<crc>').
+    if canonical_root == "/":
+        add_slug(f"--{_cksum_path('/')}", "/", "legacy-root-slug")
+    for path_str, _orig_reason in [(canonical_root, "canonical-root")] + candidate_paths:
+        name = Path(path_str).name
+        if name and not name.isascii():
+            char_slug = f"{_sanitize_hoard_basename_chars(path_str)}-{_cksum_path(path_str)}"
+            add_slug(char_slug, path_str, "legacy-utf8-locale")
+
+    return specs
+
+
+def _ensure_no_pending_supersession(layer: Path) -> None:
+    journal = layer / ".codex-supersession.json"
+    if journal.exists() or journal.is_symlink():
+        fail(f"refusing to reconcile layer with pending supersession journal: {journal}")
+
+
+def hoard_reconcile(args) -> None:
+    """Discover legacy worktree/subdir hoard layers and copy memories safely into canonical scope."""
+    raw_cwd = Path(args.cwd)
+    canonical_cwd, canonical_root, resolved_via = _resolve_hoard_project_root(raw_cwd)
+    canonical_slug = _hoard_slug_for_path(canonical_root)
+    dry_run = not args.yes
+
+    hroot = hoard_root(create=False)
+    projects_dir = hroot / "projects"
+    dest_dir = projects_dir / canonical_slug
+    canonical_info = {
+        "root": canonical_root,
+        "slug": canonical_slug,
+        "path": str(dest_dir),
+        "via": resolved_via,
+    }
+
+    if not safe_owned_tree(projects_dir, create=False):
+        print(json.dumps({
+            "canonical": canonical_info,
+            "dry_run": dry_run,
+            "source_preserved": True,
+            "candidates": [],
+            "copied": [],
+            "identical": [],
+            "conflicts": [],
+            "skipped": [],
+            "truncated": False,
+        }, ensure_ascii=False))
+        return
+
+    if dest_dir.is_symlink():
+        fail(f"refusing symlink directory: {dest_dir}")
+    if dest_dir.exists():
+        safe_owned_tree(dest_dir, create=False)
+        _ensure_no_pending_supersession(dest_dir)
+        safe_file(dest_dir / ".codex-write.lock", missing_ok=True)
+
+    specs = _discover_legacy_hoard_specs(raw_cwd, canonical_cwd, canonical_root, resolved_via, canonical_slug)
+    candidates_out = []
+    skipped = []
+    truncated = False
+    total_md_files = 0
+    scanned_sources: list[tuple[str, Path, list[tuple[Path, str]]]] = []
+
+    # Pre-validate matching legacy directories and bounded files before mutating anything.
+    for slug, origin, reason in specs:
+        cand_dir = projects_dir / slug
+        if not cand_dir.exists() and not cand_dir.is_symlink():
+            continue
+        safe_owned_tree(cand_dir, create=False)
+        _ensure_no_pending_supersession(cand_dir)
+        safe_file(cand_dir / ".codex-write.lock", missing_ok=True)
+
+        md_items: list[Path] = []
+        non_md_skipped: list[dict[str, str]] = []
+        for raw_index, item in enumerate(cand_dir.iterdir()):
+            if raw_index >= MAX_HOARD_RECONCILE_ENTRIES:
+                truncated = True
+                break
+            if item.name == ".codex-write.lock":
+                continue
+            if item.name.startswith(".") or not item.name.endswith(".md"):
+                non_md_skipped.append({"source": str(item), "source_slug": slug, "reason": "non-markdown"})
+                continue
+            if total_md_files + len(md_items) >= MAX_HOARD_RECONCILE_FILES:
+                truncated = True
+                break
+            md_items.append(item)
+
+        md_items.sort(key=lambda p: p.name)
+        non_md_skipped.sort(key=lambda row: row["source"])
+        skipped.extend(non_md_skipped)
+        total_md_files += len(md_items)
+
+        validated_files: list[tuple[Path, str]] = []
+        for item in md_items:
+            data = _read_safe_bytes(item)
+            validated_files.append((item, hashlib.sha256(data).hexdigest()))
+
+        candidates_out.append({
+            "slug": slug,
+            "path": str(cand_dir),
+            "origin": origin,
+            "reason": reason,
+            "memory_count": len(validated_files),
+        })
+        scanned_sources.append((slug, cand_dir, validated_files))
+
+    # Pre-validate colliding destination targets and classify dry-run plan.
+    dest_existing_sha: dict[str, str] = {}
+    planned_by_name: dict[str, tuple[str, str, Path]] = {}
+    planned_copies: list[tuple[str, Path, str]] = []
+    dry_identical = []
+    dry_conflicts = []
+
+    for slug, _cand_dir, files in scanned_sources:
+        for item, src_sha in files:
+            dest_file = dest_dir / item.name
+            if item.name not in dest_existing_sha and (dest_file.exists() or dest_file.is_symlink()):
+                dest_existing_sha[item.name] = hashlib.sha256(_read_safe_bytes(dest_file)).hexdigest()
+
+            if item.name in dest_existing_sha:
+                dest_sha = dest_existing_sha[item.name]
+                if src_sha == dest_sha:
+                    dry_identical.append({
+                        "id": item.stem,
+                        "source": str(item),
+                        "destination": str(dest_file),
+                        "source_slug": slug,
+                    })
+                else:
+                    dry_conflicts.append({
+                        "id": item.stem,
+                        "source": str(item),
+                        "destination": str(dest_file),
+                        "source_slug": slug,
+                        "conflict_scope": "destination",
+                        "source_sha256": src_sha,
+                        "existing_sha256": dest_sha,
+                        "destination_sha256": dest_sha,
+                    })
+                continue
+
+            if item.name in planned_by_name:
+                first_sha, first_slug, first_path = planned_by_name[item.name]
+                if src_sha == first_sha:
+                    dry_identical.append({
+                        "id": item.stem,
+                        "source": str(item),
+                        "destination": str(dest_file),
+                        "source_slug": slug,
+                    })
+                else:
+                    dry_conflicts.append({
+                        "id": item.stem,
+                        "source": str(item),
+                        "destination": str(dest_file),
+                        "source_slug": slug,
+                        "conflict_scope": "legacy-candidate",
+                        "conflict_with": str(first_path),
+                        "conflict_with_slug": first_slug,
+                        "source_sha256": src_sha,
+                        "existing_sha256": first_sha,
+                    })
+                continue
+
+            planned_by_name[item.name] = (src_sha, slug, item)
+            planned_copies.append((slug, item, src_sha))
+
+    if dry_run:
+        planned_out = [{
+            "id": item.stem,
+            "source": str(item),
+            "destination": str(dest_dir / item.name),
+            "source_slug": slug,
+        } for slug, item, _sha in planned_copies]
+        print(json.dumps({
+            "canonical": canonical_info,
+            "dry_run": True,
+            "source_preserved": True,
+            "candidates": candidates_out,
+            "copied": planned_out,
+            "identical": dry_identical,
+            "conflicts": dry_conflicts,
+            "skipped": skipped,
+            "truncated": truncated,
+        }, ensure_ascii=False))
+        return
+
+    copied = []
+    live_identical = []
+    live_conflicts = []
+    if scanned_sources and any(files for _s, _d, files in scanned_sources):
+        if planned_copies:
+            safe_owned_tree(dest_dir, create=True)
+        lock_dirs: list[Path] = []
+        if dest_dir.exists():
+            lock_dirs.append(dest_dir)
+        for _slug, cand_dir, files in scanned_sources:
+            if files and cand_dir not in lock_dirs:
+                lock_dirs.append(cand_dir)
+        lock_dirs.sort(key=lambda p: str(p))
+
+        with contextlib.ExitStack() as stack:
+            for ldir in lock_dirs:
+                safe_owned_tree(ldir, create=False)
+                stack.enter_context(locked(ldir / ".codex-write.lock"))
+            if dest_dir.exists():
+                safe_owned_tree(dest_dir, create=False)
+                _ensure_no_pending_supersession(dest_dir)
+            for _slug, cand_dir, _files in scanned_sources:
+                safe_owned_tree(cand_dir, create=False)
+                _ensure_no_pending_supersession(cand_dir)
+
+            for slug, _cand_dir, files in scanned_sources:
+                for item, expected_sha in files:
+                    if not item.exists() and not item.is_symlink():
+                        skipped.append({
+                            "id": item.stem,
+                            "source": str(item),
+                            "source_slug": slug,
+                            "reason": "missing",
+                        })
+                        continue
+                    data = _read_safe_bytes(item)
+                    src_sha = hashlib.sha256(data).hexdigest()
+                    if src_sha != expected_sha:
+                        skipped.append({
+                            "id": item.stem,
+                            "source": str(item),
+                            "source_slug": slug,
+                            "reason": "changed",
+                        })
+                        continue
+                    dest_file = dest_dir / item.name
+                    if dest_file.exists() or dest_file.is_symlink():
+                        dest_sha = hashlib.sha256(_read_safe_bytes(dest_file)).hexdigest()
+                        if src_sha == dest_sha:
+                            live_identical.append({
+                                "id": item.stem,
+                                "source": str(item),
+                                "destination": str(dest_file),
+                                "source_slug": slug,
+                            })
+                        else:
+                            live_conflicts.append({
+                                "id": item.stem,
+                                "source": str(item),
+                                "destination": str(dest_file),
+                                "source_slug": slug,
+                                "conflict_scope": "destination",
+                                "source_sha256": src_sha,
+                                "existing_sha256": dest_sha,
+                                "destination_sha256": dest_sha,
+                            })
+                        continue
+                    try:
+                        atomic_create(dest_file, data)
+                        copied.append({
+                            "id": item.stem,
+                            "source": str(item),
+                            "destination": str(dest_file),
+                            "source_slug": slug,
+                        })
+                    except FileExistsError:
+                        dest_sha = hashlib.sha256(_read_safe_bytes(dest_file)).hexdigest()
+                        if src_sha == dest_sha:
+                            live_identical.append({
+                                "id": item.stem,
+                                "source": str(item),
+                                "destination": str(dest_file),
+                                "source_slug": slug,
+                            })
+                        else:
+                            live_conflicts.append({
+                                "id": item.stem,
+                                "source": str(item),
+                                "destination": str(dest_file),
+                                "source_slug": slug,
+                                "conflict_scope": "destination",
+                                "source_sha256": src_sha,
+                                "existing_sha256": dest_sha,
+                                "destination_sha256": dest_sha,
+                            })
+    else:
+        live_identical = dry_identical
+        live_conflicts = dry_conflicts
+
+    print(json.dumps({
+        "canonical": canonical_info,
+        "dry_run": False,
+        "source_preserved": True,
+        "candidates": candidates_out,
+        "copied": copied,
+        "identical": live_identical,
+        "conflicts": live_conflicts,
+        "skipped": skipped,
+        "truncated": truncated,
+    }, ensure_ascii=False))
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -1680,6 +2122,10 @@ def parser() -> argparse.ArgumentParser:
     read.add_argument("--cwd", default=os.getcwd())
     read.add_argument("--id", required=True)
     read.set_defaults(run=memory_read)
+    reconcile = sub.add_parser("hoard-reconcile")
+    reconcile.add_argument("--cwd", default=os.getcwd())
+    reconcile.add_argument("--yes", action="store_true")
+    reconcile.set_defaults(run=hoard_reconcile)
     return p
 
 

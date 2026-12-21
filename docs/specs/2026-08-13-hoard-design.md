@@ -1,7 +1,8 @@
 # The hoard — durable cross-project memory for squirrel-mode
 
 Status: phase 1 implemented (§12, phase 1 — the storage layout, `scripts/hoard-search.sh`,
-`/squirrel:stash`, `/squirrel:dig` and ADR-0008's auto-approval), Claude Code only;
+`/squirrel:stash`, `/squirrel:dig`, ADR-0008's auto-approval on Claude Code, plus the shared
+Codex/Antigravity helper `targets/codex/runtime/squirrel.py`);
 phases 2-4 are not started.
 What they still owe: the session-start brief with both its caps and the `memory`
 profile field (§7.2, §7.5); automatic correction capture, the inbox, `seen`, repetition and
@@ -93,9 +94,18 @@ status line above was corrected for.
   inbox/<id>.md               # candidates awaiting triage
 ```
 
-`<slug>` is `project_slug()` from `scripts/load-profile.sh` — `basename-hash` of the cwd, the exact
-function the checkpoint directories already use. A project's checkpoint and its memories sort under
-the same slug, and no new path-derivation code exists to disagree with the old one.
+`<slug>` is the canonical project slug shared by `project_slug()` in `scripts/load-profile.sh` and
+`hoard_project_slug()` in `targets/codex/runtime/squirrel.py` — `<safe_base>-<cksum>` of the
+canonical Git repository root resolved via `git rev-parse --git-common-dir` (with repository
+discovery overrides `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CEILING_DIRECTORIES`,
+`GIT_DISCOVERY_ACROSS_FILESYSTEM`, and `GIT_NAMESPACE` unset), or canonical `cwd` outside Git. Main
+checkouts, subdirectories, and linked worktrees of one repository share a single project layer,
+while distinct repositories with the same basename are separated by hashing their full canonical
+path. Canonical scope resolution always precedes retrieval and deduplication; pre-unification
+worktree or subdirectory directories are never merged or deleted silently and can be inspected and
+copied explicitly via `squirrel.py hoard-reconcile` (see
+`docs/specs/2026-12-21-hoard-project-identity.md`).
 
 `<id>` is `<UTC timestamp>-<slugified title>`, for example
 `20260813T142530Z-never-commit-without-running-tests.md`. It is sortable by time, readable without
