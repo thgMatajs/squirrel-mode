@@ -314,4 +314,169 @@ assert_contains "$ckpt_skill" "session-show" "SKILL.md names session-show/sessio
 assert_contains "$ckpt_skill" "update_steps" "SKILL.md clarifies native turn checklists do not replace session checkpoints"
 assert_contains "$ckpt_skill" "Shared project checkpoint" "SKILL.md keeps explicit shared-checkpoint workflow distinct"
 
+# 16. Issue #18 CA-04: Antigravity hooks.json installs PostInvocation and migrates legacy v1 -> v2
+sh "$ag_install" --yes >/dev/null
+assert_contains "$(cat "$GEMINI_CONFIG_DIR/hooks.json")" '"PostInvocation"' "install wires PostInvocation hook alongside SessionStart"
+
+# Legacy v1 (SessionStart-only) upgrades cleanly to v2 preserving third-party hooks
+runtime_cmd="python3 $(python3 -c 'import pathlib,shlex,sys; print(shlex.quote(str(pathlib.Path(sys.argv[1]).resolve())))' "$runtime") session-hook --format antigravity"
+python3 - "$GEMINI_CONFIG_DIR/hooks.json" "$runtime_cmd" <<'PYV1'
+import json, pathlib, sys
+cfg = {
+    "other-plugin": {"SessionStart": [{"type": "command", "command": "echo keep"}]},
+    "squirrel-mode": {"SessionStart": [{"type": "command", "command": sys.argv[2], "timeout": 5}]},
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+PYV1
+python3 "$runtime" hooks-enable --target antigravity >/dev/null
+v2_ok=$(python3 - "$GEMINI_CONFIG_DIR/hooks.json" <<'PYV2'
+import json, pathlib, sys
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert "other-plugin" in cfg, cfg
+sm = cfg["squirrel-mode"]
+assert "SessionStart" in sm and "PostInvocation" in sm, sm
+print("ok")
+PYV2
+)
+assert_eq "ok" "$v2_ok" "hooks-enable migrates legacy v1 squirrel-mode hook to v2 and preserves third-party hooks"
+
+# Legacy v1 can also be disabled cleanly
+python3 - "$GEMINI_CONFIG_DIR/hooks.json" "$runtime_cmd" <<'PYV1B'
+import json, pathlib, sys
+cfg = {
+    "other-plugin": {"SessionStart": [{"type": "command", "command": "echo keep"}]},
+    "squirrel-mode": {"SessionStart": [{"type": "command", "command": sys.argv[2], "timeout": 5}]},
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+PYV1B
+python3 "$runtime" hooks-disable --target antigravity >/dev/null
+assert_contains "$(cat "$GEMINI_CONFIG_DIR/hooks.json")" '"other-plugin"' "hooks-disable on v1 preserves third-party hooks"
+assert_not_contains "$(cat "$GEMINI_CONFIG_DIR/hooks.json")" '"squirrel-mode"' "hooks-disable cleanly removes legacy v1 squirrel-mode hook"
+
+# 17. Issue #18 CA-04: PostInvocation fast-path, stale detection, dedup, clean turns, and symlink refusal
+tx_dir="$tmp/transcripts"
+mkdir -p "$tx_dir"
+
+# 17a. Intermediate tool round (last step is GENERIC) exits via fast-path without resolving cwd
+tx_mid="$tx_dir/mid.jsonl"
+cat >"$tx_mid" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"edit file"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_file","args":{"Path":"/tmp/a.txt"}}]}
+{"step_index":2,"type":"GENERIC","content":"Created file."}
+JSONL
+mid_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-mid","cwd":"/nonexistent/path/fastpath","transcriptPath":"%s","invocationNum":0}' "$tx_mid" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$mid_out" "PostInvocation intermediate tool round returns {} via fast-path"
+
+# 17b. End-of-turn read-only work returns {}
+tx_ro="$tx_dir/readonly.jsonl"
+cat >"$tx_ro" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"read file"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.txt"}}]}
+{"step_index":2,"type":"GENERIC","content":"seed"}
+{"step_index":3,"type":"PLANNER_RESPONSE","content":"seed"}
+JSONL
+ro_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-ro","cwd":"%s","transcriptPath":"%s","invocationNum":1}' "$tmp/repo" "$tx_ro" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$ro_out" "PostInvocation stays silent on read-only turn"
+
+# 17c. End-of-turn meaningful write without checkpoint emits strict protojson non-blocking reminder
+tx_stale="$tx_dir/stale.jsonl"
+cat >"$tx_stale" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"update code"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file","args":{"Path":"/tmp/repo/app.py"}}]}
+{"step_index":2,"type":"GENERIC","content":"Made 1 replacement"}
+{"step_index":3,"type":"PLANNER_RESPONSE","content":"Done."}
+JSONL
+stale_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-stale","cwd":"%s","transcriptPath":"%s","invocationNum":1}' "$tmp/repo" "$tx_stale" \
+  | python3 "$runtime" session-hook --format antigravity)
+stale_ok=$(printf '%s' "$stale_out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d
+assert d["terminationBehavior"] == "", d
+assert len(d["injectSteps"]) == 1, d
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "checkpoint may be stale" in msg, msg
+print("ok")
+')
+assert_eq "ok" "$stale_ok" "PostInvocation emits strict protojson reminder when meaningful work lacks checkpoint"
+
+# 17d. Meaningful work followed by squirrel.py session-write in same turn stays silent
+printf '## Doing\nUpdated\n\n## Next\nVerify\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session conv-updated --expected missing >/dev/null
+tx_updated="$tx_dir/updated.jsonl"
+cat >"$tx_updated" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"update code and checkpoint"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file","args":{"Path":"/tmp/repo/app.py"}}]}
+{"step_index":2,"type":"GENERIC","content":"Made 1 replacement"}
+{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 /path/squirrel.py session-write --cwd /tmp/repo --session conv-updated --expected missing"}}]}
+{"step_index":4,"type":"GENERIC","content":"{}"}
+{"step_index":5,"type":"PLANNER_RESPONSE","content":"Done."}
+JSONL
+updated_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-updated","cwd":"%s","transcriptPath":"%s","invocationNum":2}' "$tmp/repo" "$tx_updated" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$updated_out" "PostInvocation stays silent when session-write updated checkpoint in same turn"
+
+# 17e. Reminder already injected in current turn is deduplicated
+tx_dedup="$tx_dir/dedup.jsonl"
+cat >"$tx_dedup" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"update code"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_file","args":{"Path":"/tmp/repo/new.py"}}]}
+{"step_index":2,"type":"GENERIC","content":"Created file"}
+{"step_index":3,"type":"SYSTEM_MESSAGE","content":"squirrel-mode: checkpoint may be stale after meaningful work this turn; update it if Doing or Next changed."}
+{"step_index":4,"type":"PLANNER_RESPONSE","content":"Done."}
+JSONL
+dedup_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-dedup","cwd":"%s","transcriptPath":"%s","invocationNum":2}' "$tmp/repo" "$tx_dedup" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$dedup_out" "PostInvocation deduplicates reminder within same turn"
+
+# 17f. New USER_INPUT resets turn state (prior turn meaningful, current turn read-only -> silent)
+tx_reset="$tx_dir/reset.jsonl"
+cat >"$tx_reset" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"turn 1 edit"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_file","args":{"Path":"/tmp/repo/a.py"}}]}
+{"step_index":2,"type":"PLANNER_RESPONSE","content":"Edited."}
+{"step_index":3,"type":"USER_INPUT","content":"turn 2 question"}
+{"step_index":4,"type":"PLANNER_RESPONSE","content":"Answered."}
+JSONL
+reset_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-reset","cwd":"%s","transcriptPath":"%s","invocationNum":0}' "$tmp/repo" "$tx_reset" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$reset_out" "PostInvocation resets meaningful-work tracking on new USER_INPUT"
+
+# 17g. Meaningful git commit with older checkpoint emits reminder; newer checkpoint mtime stays silent
+printf '## Doing\nOld state\n\n## Next\nCommit\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session conv-git --expected missing >"$tmp/conv-git.out"
+conv_git_ckpt=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/conv-git.out")
+tx_git="$tx_dir/git.jsonl"
+cat >"$tx_git" <<'JSONL'
+{"step_index":0,"type":"USER_INPUT","content":"commit changes"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"git commit -m feat"}}]}
+{"step_index":2,"type":"GENERIC","content":"[main 1234567] feat"}
+{"step_index":3,"type":"PLANNER_RESPONSE","content":"Committed."}
+JSONL
+python3 - "$conv_git_ckpt" "$tx_git" <<'PYMTIME'
+import os, sys, time
+now = time.time()
+os.utime(sys.argv[1], (now - 60, now - 60))
+os.utime(sys.argv[2], (now, now))
+PYMTIME
+git_stale_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-git","cwd":"%s","transcriptPath":"%s","invocationNum":1}' "$tmp/repo" "$tx_git" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_contains "$git_stale_out" "checkpoint may be stale" "PostInvocation reminds on git commit when checkpoint is older than transcript"
+
+python3 - "$conv_git_ckpt" "$tx_git" <<'PYMTIME2'
+import os, sys, time
+now = time.time()
+os.utime(sys.argv[2], (now - 60, now - 60))
+os.utime(sys.argv[1], (now, now))
+PYMTIME2
+git_fresh_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-git","cwd":"%s","transcriptPath":"%s","invocationNum":1}' "$tmp/repo" "$tx_git" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$git_fresh_out" "PostInvocation stays silent when checkpoint mtime is newer than transcript"
+
+# 17h. Symlinked transcript fails open silently ({})
+ln -s "$tx_stale" "$tx_dir/sym-stale.jsonl"
+sym_tx_out=$(printf '{"hookEventName":"PostInvocation","conversationId":"conv-stale","cwd":"%s","transcriptPath":"%s","invocationNum":1}' "$tmp/repo" "$tx_dir/sym-stale.jsonl" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_eq "{}" "$sym_tx_out" "PostInvocation fails open silently on symlinked transcriptPath"
+
 assert_report

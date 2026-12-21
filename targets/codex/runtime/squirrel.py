@@ -116,6 +116,11 @@ def safe_owned_tree(path: Path, create: bool = False) -> bool:
         relative = path.relative_to(squirrel_root)
     except ValueError:
         fail(f"path is outside squirrel state: {path}")
+    if squirrel_root.is_symlink():
+        fail(f"refusing symlink directory: {squirrel_root}")
+    if not squirrel_root.exists():
+        if not create:
+            return False
     safe_dir(squirrel_root, create=create)
     current = squirrel_root
     for part in relative.parts:
@@ -228,6 +233,69 @@ class locked:
         os.close(self.fd)
 
 
+DEFAULT_MAX_AGE_DAYS = 14
+
+
+def _parse_positive_int(raw: str) -> int | None:
+    stripped = raw.strip()
+    if not re.fullmatch(r"[0-9]+", stripped):
+        return None
+    value = int(stripped)
+    return value if value >= 1 else None
+
+
+def resolve_max_age_days(cli_value: int | None, *, fail_closed: bool = False) -> int:
+    """Resolve checkpoint max-age (days >= 1): CLI > env > ~/.squirrel/profile.md > 14."""
+    if cli_value is not None:
+        if cli_value < 1:
+            fail("max-age-days must be a positive integer (>= 1)")
+        return cli_value
+
+    env_raw = os.environ.get("SQUIRREL_CHECKPOINT_MAX_AGE_DAYS")
+    if env_raw is not None and env_raw.strip() != "":
+        parsed_env = _parse_positive_int(env_raw)
+        if parsed_env is not None:
+            return parsed_env
+        if fail_closed:
+            fail("SQUIRREL_CHECKPOINT_MAX_AGE_DAYS must be a positive integer (>= 1)")
+
+    profile_raw: str | None = None
+    try:
+        squirrel_root = home() / ".squirrel"
+        if squirrel_root.exists() or squirrel_root.is_symlink():
+            safe_dir(squirrel_root, create=False)
+            profile_path = squirrel_root / "profile.md"
+            st = safe_file(profile_path, missing_ok=True)
+            if st is not None:
+                if st.st_size > 4096:
+                    if fail_closed:
+                        fail("~/.squirrel/profile.md exceeds 4 KB")
+                else:
+                    lines = profile_path.read_text(encoding="utf-8").splitlines()
+                    if len(lines) > 64:
+                        if fail_closed:
+                            fail("~/.squirrel/profile.md exceeds 64 lines")
+                    else:
+                        for line in lines:
+                            match = re.match(r"^checkpoint_max_age_days\s*:(.*)$", line)
+                            if match:
+                                profile_raw = match.group(1)
+                                break
+    except (StateError, OSError, UnicodeError):
+        if fail_closed:
+            raise
+        return DEFAULT_MAX_AGE_DAYS
+
+    if profile_raw is not None:
+        parsed_profile = _parse_positive_int(profile_raw)
+        if parsed_profile is not None:
+            return parsed_profile
+        if fail_closed:
+            fail("checkpoint_max_age_days in ~/.squirrel/profile.md must be a positive integer (>= 1)")
+
+    return DEFAULT_MAX_AGE_DAYS
+
+
 def checkpoint_path(cwd: Path) -> tuple[Path, str]:
     identity, slug = project_identity(cwd)
     root = home() / ".squirrel"
@@ -237,9 +305,10 @@ def checkpoint_path(cwd: Path) -> tuple[Path, str]:
 
 
 def checkpoint_show(args) -> None:
+    max_age_days = resolve_max_age_days(args.max_age_days)
     path, identity = checkpoint_path(Path(args.cwd))
     revision, body, mtime = read_revision(path)
-    stale = bool(mtime and time.time() - mtime > args.max_age_days * 86400)
+    stale = bool(mtime and time.time() - mtime > max_age_days * 86400)
     print(json.dumps({"path": str(path), "identity": identity, "revision": revision,
                       "body": body, "stale": stale,
                       "age_days": None if mtime is None else round((time.time()-mtime)/86400, 1)}, ensure_ascii=False))
@@ -262,17 +331,23 @@ def checkpoint_write(args) -> None:
     print(json.dumps({"path": str(path), "revision": hashlib.sha256(content).hexdigest()}))
 
 
+def session_checkpoints_dir(cwd: Path, create: bool = False) -> tuple[Path, str, bool]:
+    identity, slug = project_identity(cwd)
+    directory = home() / ".squirrel" / "checkpoints" / "codex-sessions-v1" / slug
+    exists = safe_owned_tree(directory, create=create)
+    return directory, identity, exists
+
+
 def session_checkpoint_path(cwd: Path, session: str) -> tuple[Path, str]:
     # Do not accept paths or arbitrary filenames from hook input.
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", session):
         fail("invalid session identifier")
-    identity, slug = project_identity(cwd)
-    directory = home() / ".squirrel" / "checkpoints" / "codex-sessions-v1" / slug
-    safe_owned_tree(directory, create=True)
+    directory, identity, _exists = session_checkpoints_dir(cwd, create=True)
     return directory / (session + ".md"), identity
 
 
 def session_show(args) -> None:
+    max_age_days = resolve_max_age_days(args.max_age_days)
     path, identity = session_checkpoint_path(Path(args.cwd), args.session)
     st = safe_file(path, missing_ok=True)
     if st and st.st_size > 100_000:
@@ -283,14 +358,21 @@ def session_show(args) -> None:
     age = None if mtime is None else max(0, time.time() - mtime)
     print(json.dumps({"path": str(path), "identity": identity, "session": args.session,
                       "revision": revision, "body": body,
-                      "stale": age is not None and age > args.max_age_days * 86400,
+                      "stale": age is not None and age > max_age_days * 86400,
                       "updated_at": None if mtime is None else dt.datetime.fromtimestamp(mtime, dt.timezone.utc).isoformat(),
                       "age_days": None if age is None else round(age / 86400, 1)}, ensure_ascii=False))
 
 
 def validate_session_body(body: str) -> None:
     if not re.search(r"(?m)^## Doing\s*$", body) or not re.search(r"(?m)^## Next\s*$", body):
-        fail("malformed session checkpoint: Doing and Next headings are required")
+        fail(
+            "malformed session checkpoint: Doing and Next headings are required. Expected format:\n"
+            "## Doing\n"
+            "<current task>\n"
+            "\n"
+            "## Next\n"
+            "<single startable step>"
+        )
     # Defense in depth only: semantic privacy filtering still depends on the
     # model and cannot be guaranteed by patterns.
     if re.search(r"(?i)-----BEGIN (?:[A-Z0-9 ]* )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\bsk-[A-Za-z0-9_-]{16,}|\bAKIA[A-Z0-9]{16}\b|(?:R\$|\$|€|£)\s*\d", body):
@@ -323,6 +405,7 @@ def session_write(args) -> None:
 
 
 def session_list(args) -> None:
+    max_age_days = resolve_max_age_days(args.max_age_days)
     path, identity = session_checkpoint_path(Path(args.cwd), "placeholder")
     entries = []
     truncated = False
@@ -344,13 +427,149 @@ def session_list(args) -> None:
             entries.append({"session": item.stem, "path": str(item), "revision": revision,
                             "age_days": round(age / 86400, 1),
                             "updated_at": dt.datetime.fromtimestamp(mtime, dt.timezone.utc).isoformat(),
-                            "stale": age > args.max_age_days * 86400, "mtime": mtime})
+                            "stale": age > max_age_days * 86400, "mtime": mtime})
         except (StateError, OSError, UnicodeError):
             entries.append({"session": item.stem, "path": str(item), "error": "unreadable or unsafe checkpoint", "mtime": 0})
     entries.sort(key=lambda entry: entry["mtime"], reverse=True)
     for entry in entries:
         del entry["mtime"]
     print(json.dumps({"identity": identity, "sessions": entries[:args.limit], "truncated": truncated}, ensure_ascii=False))
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _next_archive_dest(archive_dir: Path, session: str, mtime: float) -> Path:
+    """Pick a non-colliding archive target path, refusing symlinks/hard-links."""
+    primary = archive_dir / f"{session}.md"
+    if archive_dir.exists():
+        safe_file(primary, missing_ok=True)
+        if not primary.exists():
+            return primary
+        stamp = int(mtime)
+        stamped = archive_dir / f"{session}.{stamp}.md"
+        safe_file(stamped, missing_ok=True)
+        if not stamped.exists():
+            return stamped
+        for seq in range(1, 1000):
+            candidate = archive_dir / f"{session}.{stamp}.{seq}.md"
+            safe_file(candidate, missing_ok=True)
+            if not candidate.exists():
+                return candidate
+        fail(f"could not allocate unique archive filename for session {session}")
+    return primary
+
+
+def session_archive(args) -> None:
+    """Move expired per-session checkpoints into <slug_dir>/archive/ without deletion."""
+    max_age_days = resolve_max_age_days(args.max_age_days, fail_closed=True)
+    dry_run = not args.yes
+    directory, identity, exists = session_checkpoints_dir(Path(args.cwd), create=False)
+    if not exists:
+        print(json.dumps({
+            "identity": identity,
+            "dry_run": dry_run,
+            "max_age_days": max_age_days,
+            "archived": [],
+            "skipped": [],
+            "truncated": False,
+        }, ensure_ascii=False))
+        return
+
+    archive_dir = directory / "archive"
+    if archive_dir.is_symlink():
+        fail(f"refusing symlink directory: {archive_dir}")
+    if archive_dir.exists() and not archive_dir.is_dir():
+        fail(f"archive path exists and is not a directory: {archive_dir}")
+
+    now = time.time()
+    threshold = max_age_days * 86400
+    candidates: list[tuple[Path, float, float]] = []
+    truncated = False
+
+    # Pre-validate all matching session checkpoint entries before any write so
+    # symlinked or hard-linked targets fail with zero filesystem mutations.
+    for index, item in enumerate(directory.iterdir()):
+        if index >= 500:
+            truncated = True
+            break
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.md", item.name):
+            continue
+        st = safe_file(item)
+        assert st is not None
+        age = max(0.0, now - st.st_mtime)
+        if age > threshold:
+            candidates.append((item, st.st_mtime, round(age / 86400, 1)))
+
+    candidates.sort(key=lambda row: row[0].name)
+
+    if dry_run:
+        planned = []
+        for item, mtime, age_days in candidates:
+            dest = _next_archive_dest(archive_dir, item.stem, mtime)
+            planned.append({
+                "session": item.stem,
+                "source": str(item),
+                "destination": str(dest),
+                "age_days": age_days,
+            })
+        print(json.dumps({
+            "identity": identity,
+            "dry_run": True,
+            "max_age_days": max_age_days,
+            "archived": planned,
+            "skipped": [],
+            "truncated": truncated,
+        }, ensure_ascii=False))
+        return
+
+    archived = []
+    skipped = []
+    for item, _scan_mtime, _scan_age in candidates:
+        with locked(item.with_suffix(".md.lock")):
+            st = safe_file(item, missing_ok=True)
+            if st is None:
+                skipped.append({"session": item.stem, "source": str(item), "reason": "missing"})
+                continue
+            age = max(0.0, time.time() - st.st_mtime)
+            if age <= threshold:
+                skipped.append({"session": item.stem, "source": str(item), "reason": "updated"})
+                continue
+            safe_owned_tree(archive_dir, create=True)
+            dest: Path | None = None
+            for _attempt in range(100):
+                candidate = _next_archive_dest(archive_dir, item.stem, st.st_mtime)
+                try:
+                    os.link(item, candidate)
+                    dest = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if dest is None:
+                fail(f"could not archive session checkpoint without collision: {item}")
+            os.unlink(item)
+            _fsync_dir(archive_dir)
+            _fsync_dir(directory)
+            archived.append({
+                "session": item.stem,
+                "source": str(item),
+                "destination": str(dest),
+                "age_days": round(age / 86400, 1),
+            })
+
+    print(json.dumps({
+        "identity": identity,
+        "dry_run": False,
+        "max_age_days": max_age_days,
+        "archived": archived,
+        "skipped": skipped,
+        "truncated": truncated,
+    }, ensure_ascii=False))
 
 
 def _antigravity_settings_path(create_dir: bool = False) -> tuple[Path, bool]:
@@ -533,6 +752,208 @@ def load_antigravity_profile() -> str:
         return f"\nSquirrel profile unavailable: {exc}"
 
 
+STALE_CHECKPOINT_REMINDER = (
+    "squirrel-mode: checkpoint may be stale after meaningful work this turn; "
+    "update it if Doing or Next changed."
+)
+
+_MEANINGFUL_CMD_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:git(?:\s+-[^\s]+(?:\s+[^\s-][^\s]*)?)*\s+(?:commit|merge|push)|mv|rm)(?:[\s;|&)]|$)"
+)
+_SESSION_WRITE_CMD_RE = re.compile(r"squirrel\.py['\"]?\s+session-write")
+
+
+def _read_last_jsonl_object(path: Path, file_size: int) -> dict | None:
+    """Fast-path read of the final non-empty JSONL object from a transcript file."""
+    if file_size <= 0:
+        return None
+    tail_bytes = 65536
+    with path.open("rb") as stream:
+        if file_size > tail_bytes:
+            stream.seek(file_size - tail_bytes)
+        chunk = stream.read()
+    stripped = chunk.rstrip(b"\r\n \t")
+    if not stripped:
+        return None
+    nl = stripped.rfind(b"\n")
+    if nl != -1:
+        last_line = stripped[nl + 1:]
+    elif file_size <= tail_bytes:
+        last_line = stripped
+    else:
+        # Final JSONL line exceeded 64 KB: fall back to streaming for the last line.
+        last_line = b""
+        with path.open("rb") as stream:
+            for raw_line in stream:
+                cand = raw_line.strip()
+                if cand:
+                    last_line = cand
+        if not last_line:
+            return None
+    try:
+        obj = json.loads(last_line.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _is_checkpoint_write_path(fpath: str, checkpoint_file: Path, ckpt_suffix: str, home_str: str) -> tuple[bool, bool]:
+    """Return (is_any_checkpoint_path, is_this_session_checkpoint)."""
+    ckpt_str = str(checkpoint_file)
+    is_any = (
+        fpath == ckpt_str
+        or (bool(home_str) and fpath.startswith(home_str + "/.squirrel/checkpoints/"))
+        or fpath.startswith("~/.squirrel/checkpoints/")
+        or "/.squirrel/checkpoints/" in fpath
+    )
+    if not is_any:
+        return False, False
+    is_own = (
+        fpath == ckpt_str
+        or fpath == "~/.squirrel/checkpoints/" + ckpt_suffix
+        or fpath.endswith("/.squirrel/checkpoints/" + ckpt_suffix)
+    )
+    return True, is_own
+
+
+def _scan_antigravity_turn(
+    transcript_path: Path,
+    checkpoint_file: Path,
+    ckpt_suffix: str,
+    home_str: str,
+) -> tuple[bool, bool, bool]:
+    """Scan current turn (since last USER_INPUT) for meaningful work and checkpoint updates."""
+    has_meaningful = False
+    stale_in_turn = False
+    already_reminded = False
+    with transcript_path.open("r", encoding="utf-8", errors="replace") as stream:
+        for raw_line in stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            step_type = obj.get("type")
+            if step_type == "USER_INPUT":
+                has_meaningful = False
+                stale_in_turn = False
+                already_reminded = False
+                continue
+            if step_type == "SYSTEM_MESSAGE":
+                content = obj.get("content")
+                if isinstance(content, str) and STALE_CHECKPOINT_REMINDER in content:
+                    already_reminded = True
+                continue
+            if step_type != "PLANNER_RESPONSE":
+                continue
+            tool_calls = obj.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                name = tc.get("name")
+                if not isinstance(name, str):
+                    continue
+                tc_args = tc.get("args")
+                if not isinstance(tc_args, dict):
+                    tc_args = {}
+                if name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit"):
+                    fpath = tc_args.get("Path") or tc_args.get("file_path") or tc_args.get("path") or ""
+                    if not isinstance(fpath, str):
+                        fpath = ""
+                    is_any_ckpt, is_own_ckpt = _is_checkpoint_write_path(
+                        fpath, checkpoint_file, ckpt_suffix, home_str
+                    )
+                    if is_any_ckpt:
+                        if is_own_ckpt:
+                            stale_in_turn = False
+                        continue
+                    has_meaningful = True
+                    stale_in_turn = True
+                elif name in ("run_command", "Bash"):
+                    cmd = tc_args.get("CommandLine") or tc_args.get("command") or ""
+                    if not isinstance(cmd, str):
+                        cmd = ""
+                    if _SESSION_WRITE_CMD_RE.search(cmd):
+                        stale_in_turn = False
+                        continue
+                    if _MEANINGFUL_CMD_RE.search(cmd):
+                        has_meaningful = True
+                        stale_in_turn = True
+                elif name in ("send_message", "SendMessage", "invoke_subagent", "Agent", "Task"):
+                    has_meaningful = True
+                    stale_in_turn = True
+    return has_meaningful, stale_in_turn, already_reminded
+
+
+def _antigravity_post_invocation(event: dict) -> None:
+    """Non-blocking Antigravity PostInvocation check for stale session checkpoints."""
+    try:
+        session = event.get("conversationId")
+        cwd = event.get("cwd")
+        transcript_raw = event.get("transcriptPath")
+        if (
+            not isinstance(session, str)
+            or not isinstance(cwd, str)
+            or not isinstance(transcript_raw, str)
+            or not session
+            or not cwd
+            or not transcript_raw
+        ):
+            print("{}")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", session):
+            print("{}")
+            return
+
+        transcript_path = Path(transcript_raw)
+        tx_st = safe_file(transcript_path, missing_ok=False)
+        assert tx_st is not None
+
+        # Fast-path: intermediate tool rounds end in a tool result or tool_calls;
+        # exit before running git rev-parse or scanning the transcript.
+        last_step = _read_last_jsonl_object(transcript_path, tx_st.st_size)
+        if (
+            last_step is None
+            or last_step.get("type") != "PLANNER_RESPONSE"
+            or last_step.get("tool_calls")
+        ):
+            print("{}")
+            return
+
+        directory, _identity, dir_exists = session_checkpoints_dir(Path(cwd), create=False)
+        slug = directory.name
+        checkpoint_file = directory / f"{session}.md"
+        ckpt_suffix = f"codex-sessions-v1/{slug}/{session}.md"
+        if checkpoint_file.is_symlink():
+            print("{}")
+            return
+        ckpt_st = safe_file(checkpoint_file, missing_ok=True) if dir_exists else None
+
+        has_meaningful, stale_in_turn, already_reminded = _scan_antigravity_turn(
+            transcript_path, checkpoint_file, ckpt_suffix, str(home())
+        )
+        if already_reminded or not has_meaningful:
+            print("{}")
+            return
+        if ckpt_st is not None:
+            if ckpt_st.st_mtime > tx_st.st_mtime or not stale_in_turn:
+                print("{}")
+                return
+
+        print(json.dumps({
+            "injectSteps": [{"systemMessage": {"systemMessage": STALE_CHECKPOINT_REMINDER}}],
+            "terminationBehavior": "",
+        }, ensure_ascii=False))
+    except (StateError, OSError, UnicodeError, ValueError, TypeError):
+        print("{}")
+
+
 def session_hook_impl(args) -> None:
     event = json.load(sys.stdin)
     if not isinstance(event, dict):
@@ -543,7 +964,11 @@ def session_hook_impl(args) -> None:
     )
     args._antigravity = is_antigravity
     if is_antigravity:
-        if event.get("hookEventName") != "SessionStart":
+        hook_event = event.get("hookEventName")
+        if hook_event == "PostInvocation":
+            _antigravity_post_invocation(event)
+            return
+        if hook_event != "SessionStart":
             print("{}")
             return
         session, cwd = event.get("conversationId"), event.get("cwd")
@@ -616,7 +1041,12 @@ def _configure_antigravity_hooks(args) -> None:
     config_dir = _antigravity_config_dir()
     config = config_dir / "hooks.json"
     command = "python3 " + shlex.quote(str(Path(__file__).resolve())) + " session-hook --format antigravity"
-    owned = {"SessionStart": [{"type": "command", "command": command, "timeout": 5}]}
+    legacy_owned_v1 = {"SessionStart": [{"type": "command", "command": command, "timeout": 5}]}
+    owned = {
+        "SessionStart": [{"type": "command", "command": command, "timeout": 5}],
+        "PostInvocation": [{"type": "command", "command": command, "timeout": 5}],
+    }
+    known_owned = (owned, legacy_owned_v1)
     with locked(config_dir / ".squirrel-hooks.lock"):
         safe_file(config, missing_ok=True)
         if args.command == "hooks-disable" and not config.exists():
@@ -629,7 +1059,7 @@ def _configure_antigravity_hooks(args) -> None:
         else:
             obj = {}
         existing = obj.get("squirrel-mode")
-        if existing is not None and existing != owned:
+        if existing is not None and existing not in known_owned:
             fail("the squirrel hook was modified; review hooks.json before changing or uninstalling it")
         if args.command == "hooks-disable" and existing is None:
             print(json.dumps({"enabled": False, "path": str(config)}))
@@ -934,7 +1364,7 @@ def parser() -> argparse.ArgumentParser:
     identity.set_defaults(run=lambda a: print(json.dumps(dict(zip(("identity", "slug"), project_identity(Path(a.cwd)))))))
     show = sub.add_parser("checkpoint-show")
     show.add_argument("--cwd", default=os.getcwd())
-    show.add_argument("--max-age-days", type=int, default=14)
+    show.add_argument("--max-age-days", type=int, default=None)
     show.set_defaults(run=checkpoint_show)
     write = sub.add_parser("checkpoint-write")
     write.add_argument("--cwd", default=os.getcwd())
@@ -947,13 +1377,18 @@ def parser() -> argparse.ArgumentParser:
         if name == "session-write":
             command.add_argument("--expected", required=True)
         else:
-            command.add_argument("--max-age-days", type=int, default=14)
+            command.add_argument("--max-age-days", type=int, default=None)
         command.set_defaults(run=handler)
     sessions = sub.add_parser("session-list")
     sessions.add_argument("--cwd", default=os.getcwd())
-    sessions.add_argument("--max-age-days", type=int, default=14)
+    sessions.add_argument("--max-age-days", type=int, default=None)
     sessions.add_argument("--limit", type=int, choices=range(1, 21), default=5)
     sessions.set_defaults(run=session_list)
+    archive = sub.add_parser("session-archive")
+    archive.add_argument("--cwd", default=os.getcwd())
+    archive.add_argument("--max-age-days", type=int, default=None)
+    archive.add_argument("--yes", action="store_true")
+    archive.set_defaults(run=session_archive)
     hook = sub.add_parser("session-hook")
     hook.add_argument("--format", choices=("auto", "codex", "antigravity"), default="auto")
     hook.set_defaults(run=session_hook)

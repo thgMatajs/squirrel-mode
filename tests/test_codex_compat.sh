@@ -400,4 +400,142 @@ assert_eq removed "$no_skill" "uninstall removes owned Codex skills"
 [ ! -e "$home/.agents/skills/squirrel-checkpoint/squirrel.py" ] && no_runtime=removed || no_runtime=present
 assert_eq removed "$no_runtime" "uninstall removes owned runtime"
 
+# --- Issue #18: CA-01 (profile checkpoint_max_age_days), CA-02 (session-archive), CA-03 (session-write skeleton) ---
+hygiene_home="$tmp/hygiene-home"
+mkdir -p "$hygiene_home/.squirrel"
+export HOME="$hygiene_home"
+
+# CA-03: malformed session-write emits actionable 4-line format skeleton
+if printf -- '- **Doing:** bullet\n- **Next:** bullet\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session bad-skel --expected missing >"$tmp/skel.out" 2>&1; then
+  skel_rc=0
+else
+  skel_rc=$?
+fi
+skel_err=$(cat "$tmp/skel.out")
+assert_eq "2" "$skel_rc" "malformed session-write exits with code 2"
+assert_contains "$skel_err" "malformed session checkpoint: Doing and Next headings are required. Expected format:" "malformed session-write includes guidance header"
+assert_contains "$skel_err" "## Doing" "malformed session-write skeleton includes Doing heading"
+assert_contains "$skel_err" "<current task>" "malformed session-write skeleton includes task placeholder"
+assert_contains "$skel_err" "## Next" "malformed session-write skeleton includes Next heading"
+assert_contains "$skel_err" "<single startable step>" "malformed session-write skeleton includes next-step placeholder"
+
+# CA-01: profile checkpoint_max_age_days precedence (CLI > env > profile.md > 14) and fail-open on reads
+printf 'language: pt-BR\ncheckpoint_max_age_days: 7\n' >"$hygiene_home/.squirrel/profile.md"
+printf '## Doing\nTen days old\n\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session ten-day --expected missing >"$tmp/ten-day.out"
+ten_day_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/ten-day.out")
+printf '## Doing\nShared ten days\n\n## Next\nContinue\n' | python3 "$runtime" checkpoint-write --cwd "$tmp/repo" --expected missing >"$tmp/shared-ten.out"
+shared_ten_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/shared-ten.out")
+python3 - "$ten_day_path" "$shared_ten_path" <<'PYAGE'
+import os, sys, time
+ten_days_ago = time.time() - (10 * 86400)
+for p in sys.argv[1:]:
+    os.utime(p, (ten_days_ago, ten_days_ago))
+PYAGE
+
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day)" '"stale": true' "session-show honors profile checkpoint_max_age_days: 7"
+assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/repo")" '"stale": true' "session-list honors profile checkpoint_max_age_days: 7"
+assert_contains "$(python3 "$runtime" checkpoint-show --cwd "$tmp/repo")" '"stale": true' "checkpoint-show honors profile checkpoint_max_age_days: 7"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day --max-age-days 30)" '"stale": false' "CLI --max-age-days overrides profile.md"
+assert_contains "$(SQUIRREL_CHECKPOINT_MAX_AGE_DAYS=30 python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day)" '"stale": false' "env SQUIRREL_CHECKPOINT_MAX_AGE_DAYS overrides profile.md"
+assert_contains "$(SQUIRREL_CHECKPOINT_MAX_AGE_DAYS=30 python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day --max-age-days 5)" '"stale": true' "CLI --max-age-days overrides env var"
+
+if python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day --max-age-days 0 >"$tmp/cli-zero.out" 2>&1; then
+  cli_zero_rc=0
+else
+  cli_zero_rc=$?
+fi
+assert_eq "2" "$cli_zero_rc" "CLI --max-age-days 0 fails fast with exit 2"
+
+printf 'checkpoint_max_age_days: 0\n' >"$hygiene_home/.squirrel/profile.md"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day)" '"stale": false' "invalid profile max_age_days (0) fails open to 14 on reads"
+rm -f "$hygiene_home/.squirrel/profile.md"
+ln -s "$tmp/repo/file" "$hygiene_home/.squirrel/profile.md"
+assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/repo")" '"stale": false' "symlinked profile.md fails open to 14 on reads"
+rm -f "$hygiene_home/.squirrel/profile.md"
+
+# CA-02: safe non-destructive session-archive (dry-run read-only, --yes moves expired only, collision disambiguation, fail-closed on invalid max-age & symlinks)
+arch_home="$tmp/archive-home"
+mkdir -p "$arch_home"
+export HOME="$arch_home"
+
+# Dry-run on fresh repo with no checkpoints creates nothing under ~/.squirrel/checkpoints/
+dry_empty=$(python3 "$runtime" session-archive --cwd "$tmp/repo")
+assert_contains "$dry_empty" '"dry_run": true' "session-archive defaults to dry-run"
+assert_contains "$dry_empty" '"archived": []' "session-archive dry-run reports empty list on fresh repo"
+assert_file_absent "$arch_home/.squirrel/checkpoints/codex-sessions-v1" "session-archive dry-run is read-only and creates no directories"
+
+printf '## Doing\nExpired v1\n\n## Next\nArchive me\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session old-sess --expected missing >"$tmp/arch-old.out"
+printf '## Doing\nFresh task\n\n## Next\nKeep me\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session fresh-sess --expected missing >"$tmp/arch-fresh.out"
+arch_old_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/arch-old.out")
+arch_fresh_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/arch-fresh.out")
+arch_slug_dir=$(dirname "$arch_old_path")
+python3 - "$arch_old_path" "$arch_fresh_path" <<'PYARCH'
+import os, sys, time
+old_ts = time.time() - (20 * 86400)
+fresh_ts = time.time() - (1 * 86400)
+os.utime(sys.argv[1], (old_ts, old_ts))
+os.utime(sys.argv[2], (fresh_ts, fresh_ts))
+PYARCH
+
+dry_arch=$(python3 "$runtime" session-archive --cwd "$tmp/repo")
+assert_contains "$dry_arch" '"session": "old-sess"' "dry-run plans archiving 20-day-old session"
+assert_not_contains "$dry_arch" '"session": "fresh-sess"' "dry-run excludes 1-day-old session"
+assert_file_exists "$arch_old_path" "dry-run does not move expired checkpoint"
+assert_file_absent "$arch_slug_dir/archive" "dry-run does not create archive directory"
+
+# Invalid env fails closed on session-archive without touching files
+if SQUIRREL_CHECKPOINT_MAX_AGE_DAYS=0 python3 "$runtime" session-archive --cwd "$tmp/repo" --yes >"$tmp/arch-badenv.out" 2>&1; then
+  badenv_rc=0
+else
+  badenv_rc=$?
+fi
+assert_eq "2" "$badenv_rc" "session-archive fails closed when SQUIRREL_CHECKPOINT_MAX_AGE_DAYS is 0"
+assert_file_exists "$arch_old_path" "failed session-archive leaves files untouched"
+
+# Symlinked archive directory refuses with zero writes
+ln -s "$tmp" "$arch_slug_dir/archive"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" --yes >"$tmp/arch-symdir.out" 2>&1; then
+  symdir_rc=0
+else
+  symdir_rc=$?
+fi
+assert_eq "2" "$symdir_rc" "session-archive refuses symlinked archive directory"
+assert_file_exists "$arch_old_path" "refused symlinked archive dir moves nothing"
+rm -f "$arch_slug_dir/archive"
+
+# Symlinked checkpoint candidate refuses with zero writes (even with valid expired file beside it)
+ln -s "$tmp/repo/file" "$arch_slug_dir/evil-link.md"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" --yes >"$tmp/arch-symfile.out" 2>&1; then
+  symfile_rc=0
+else
+  symfile_rc=$?
+fi
+assert_eq "2" "$symfile_rc" "session-archive refuses symlinked checkpoint file"
+assert_file_exists "$arch_old_path" "refused symlinked checkpoint moves nothing"
+assert_file_absent "$arch_slug_dir/archive" "refused symlinked checkpoint creates no archive dir"
+rm -f "$arch_slug_dir/evil-link.md"
+
+# Real archive (--yes) moves only expired file, preserves fresh file and contents
+real_arch=$(python3 "$runtime" session-archive --cwd "$tmp/repo" --yes)
+assert_contains "$real_arch" '"dry_run": false' "session-archive --yes executes archive"
+assert_contains "$real_arch" '"session": "old-sess"' "session-archive --yes reports archived session"
+assert_file_absent "$arch_old_path" "expired checkpoint moved out of active dir"
+assert_file_exists "$arch_slug_dir/archive/old-sess.md" "expired checkpoint moved into archive/"
+assert_contains "$(cat "$arch_slug_dir/archive/old-sess.md")" "Expired v1" "archived checkpoint content preserved"
+assert_file_exists "$arch_fresh_path" "fresh checkpoint remains active"
+
+# Collision disambiguation preserves existing archived file
+printf '## Doing\nExpired v2\n\n## Next\nSecond archive\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session old-sess --expected missing >"$tmp/arch-old2.out"
+python3 - "$arch_old_path" <<'PYARCH2'
+import os, sys, time
+old_ts = time.time() - (25 * 86400)
+os.utime(sys.argv[1], (old_ts, old_ts))
+PYARCH2
+coll_arch=$(python3 "$runtime" session-archive --cwd "$tmp/repo" --yes)
+coll_dest=$(printf '%s' "$coll_arch" | python3 -c 'import json,sys; print(json.load(sys.stdin)["archived"][0]["destination"])')
+assert_contains "$(cat "$arch_slug_dir/archive/old-sess.md")" "Expired v1" "collision disambiguation preserves first archived file"
+assert_file_exists "$coll_dest" "collision writes disambiguated archive file"
+assert_contains "$(cat "$coll_dest")" "Expired v2" "disambiguated archive file holds second version"
+export HOME="$home"
+
 assert_report

@@ -15,8 +15,9 @@
 #      On --uninstall, shared ~/.agents/skills/ entries are preserved if
 #      ~/.codex/AGENTS.md still has an active Codex squirrel-mode block.
 #   3. ~/.gemini/config/hooks.json (or $GEMINI_CONFIG_DIR/hooks.json) -
-#      manages only the top-level "squirrel-mode" SessionStart hook via
-#      squirrel.py hooks-enable/hooks-disable --target antigravity.
+#      manages only the top-level "squirrel-mode" SessionStart and
+#      PostInvocation hooks via squirrel.py hooks-enable/hooks-disable
+#      --target antigravity.
 #   4. ~/.gemini/config/.squirrel-install.lock - mkdir-based mutex held
 #      only during real writes (--yes).
 #
@@ -50,8 +51,8 @@ Usage: targets/antigravity/install.sh [--yes] [--allow-sandbox] [--uninstall] [-
 Installs squirrel-mode's Antigravity CLI artifacts:
   - a delimited block inside ~/.gemini/config/GEMINI.md (or $GEMINI_CONFIG_DIR/GEMINI.md)
   - eight skills, copied to ~/.agents/skills/<name>/SKILL.md
-  - the bundled Python 3 runtime for state skills and SessionStart hook
-  - the "squirrel-mode" SessionStart entry in ~/.gemini/config/hooks.json
+  - the bundled Python 3 runtime for state skills and lifecycle hooks
+  - the "squirrel-mode" SessionStart and PostInvocation entries in ~/.gemini/config/hooks.json
   - optional (--allow-sandbox): minimal read_file/write_file allowlist entries in
     ~/.gemini/antigravity-cli/settings.json (or $ANTIGRAVITY_CLI_SETTINGS)
 

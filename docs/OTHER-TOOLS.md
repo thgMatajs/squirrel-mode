@@ -12,7 +12,7 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
 | Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
-| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` continuity + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
+| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` + `PostInvocation` continuity + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
 
 ## Antigravity CLI install
 
@@ -45,6 +45,23 @@ refusing symlinks, and revoking only those exact entries on `--uninstall --yes`)
 Without `--allow-sandbox`, `install.sh --yes` never touches `settings.json`, and `SessionStart`
 injects a one-line notice instructing the assistant not to retry or silently bypass the sandbox if
 `squirrel.py` is denied.
+
+### Antigravity CLI `PostInvocation` stale-checkpoint check & retention
+
+Verified on `agy` CLI `1.6.1`: `hooks.json` registers both `SessionStart` and `PostInvocation`
+under `"squirrel-mode"` (upgrading older `SessionStart`-only installs cleanly). At end of turn,
+`PostInvocation` inspects only the current turn of `transcript_full.jsonl` and injects a passive
+one-line reminder via `injectSteps` (`terminationBehavior: ""`, zero extra model calls) when
+meaningful edits or `git` mutations occurred without a checkpoint update. Intermediate tool rounds
+return `{}` via a 64 KB tail fast-path with no subprocesses, and symlinked or unreadable
+transcripts fail open silently.
+
+Staleness in `squirrel.py` follows `--max-age-days` > `SQUIRREL_CHECKPOINT_MAX_AGE_DAYS` >
+`checkpoint_max_age_days` in `~/.squirrel/profile.md` > `14` (positive integers `>= 1`, failing
+open to `14` on reads when `profile.md` is missing, malformed, or blocked by the terminal
+sandbox). Move expired session checkpoints into `<slug>/archive/` without deletion via
+`python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py session-archive --cwd "$PWD"` (dry-run by
+default; pass `--yes` to move).
 
 ## Which commands port, and why the other three cannot
 
