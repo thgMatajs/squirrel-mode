@@ -476,15 +476,25 @@ trusted_runtime_path() {
   fi
 }
 
-# 3. Disable Antigravity hook and revoke squirrel-mode sandbox allowlist before removing runtime on uninstall
+# 3. Disable Antigravity hooks and revoke squirrel-mode sandbox allowlist before removing runtime on uninstall
 if [ "$action" = "uninstall" ]; then
-  hook_runtime=$(trusted_runtime_path)
+  if [ -f "$bundled_runtime" ]; then
+    hook_runtime="$bundled_runtime"
+  else
+    hook_runtime=$(trusted_runtime_path)
+  fi
+  installed_runtime_target="$agents_skills_dir/squirrel-checkpoint/squirrel.py"
+  if [ "$(classify_dedicated_file "$installed_runtime_target" "$(banner_line_for "$bundled_runtime")")" = "foreign" ]; then
+    hook_target_path="$bundled_runtime"
+  else
+    hook_target_path="$installed_runtime_target"
+  fi
   if [ -f "$hooks_file" ] && [ -n "$hook_runtime" ]; then
-    echo "Would disable the squirrel-mode Antigravity session hook in $hooks_file."
+    echo "Would disable the squirrel-mode Antigravity lifecycle hooks in $hooks_file."
     if [ "$do_write" = "yes" ]; then
-      GEMINI_CONFIG_DIR="$gemini_config_dir" python3 "$hook_runtime" hooks-disable --target antigravity >/dev/null \
-        || fail "Could not safely disable the Antigravity session hook."
-      echo "Disabled Antigravity session hook in $hooks_file."
+      GEMINI_CONFIG_DIR="$gemini_config_dir" python3 "$hook_runtime" hooks-disable --target antigravity --runtime-path "$hook_target_path" >/dev/null \
+        || fail "Could not safely disable the Antigravity lifecycle hooks."
+      echo "Disabled Antigravity lifecycle hooks in $hooks_file."
     fi
   fi
   if [ -n "$hook_runtime" ]; then
@@ -493,7 +503,7 @@ if [ "$action" = "uninstall" ]; then
     elif [ -f "$antigravity_settings_file" ]; then
       echo "Would revoke any squirrel-mode sandbox allowlist entries from $antigravity_settings_file."
       if [ "$do_write" = "yes" ]; then
-        revoke_out=$(ANTIGRAVITY_CLI_SETTINGS="$antigravity_settings_file" python3 "$hook_runtime" sandbox-revoke --target antigravity) \
+        revoke_out=$(ANTIGRAVITY_CLI_SETTINGS="$antigravity_settings_file" python3 "$hook_runtime" sandbox-revoke --target antigravity --runtime-path "$hook_target_path") \
           || fail "Could not safely revoke squirrel-mode sandbox entries from $antigravity_settings_file."
         case "$revoke_out" in
           *'"changed": true'*)
@@ -637,15 +647,15 @@ else
   fi
 fi
 
-# 5. Enable Antigravity SessionStart hook on install
+# 5. Enable Antigravity SessionStart and PostInvocation hooks on install
 if [ "$action" = "install" ]; then
-  echo "Would enable the squirrel-mode Antigravity session hook in $hooks_file."
+  echo "Would enable the squirrel-mode Antigravity lifecycle hooks in $hooks_file."
   if [ "$do_write" = "yes" ]; then
     installed_runtime=$(trusted_runtime_path)
     [ -n "$installed_runtime" ] || fail "bundled Antigravity runtime not found at $bundled_runtime"
     GEMINI_CONFIG_DIR="$gemini_config_dir" python3 "$installed_runtime" hooks-enable --target antigravity >/dev/null \
-      || fail "Could not enable the Antigravity session hook."
-    echo "Enabled Antigravity session hook in $hooks_file."
+      || fail "Could not enable the Antigravity lifecycle hooks."
+    echo "Enabled Antigravity lifecycle hooks in $hooks_file."
   fi
 
   # 6. Opt-in Antigravity CLI sandbox allowlist (--allow-sandbox)

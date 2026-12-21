@@ -405,7 +405,7 @@ hygiene_home="$tmp/hygiene-home"
 mkdir -p "$hygiene_home/.squirrel"
 export HOME="$hygiene_home"
 
-# CA-03: malformed session-write emits actionable 4-line format skeleton
+# CA-03: malformed session-write emits actionable 5-line (4 non-empty lines) format skeleton
 if printf -- '- **Doing:** bullet\n- **Next:** bullet\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session bad-skel --expected missing >"$tmp/skel.out" 2>&1; then
   skel_rc=0
 else
@@ -453,16 +453,41 @@ ln -s "$tmp/repo/file" "$hygiene_home/.squirrel/profile.md"
 assert_contains "$(python3 "$runtime" session-list --cwd "$tmp/repo")" '"stale": false' "symlinked profile.md fails open to 14 on reads"
 rm -f "$hygiene_home/.squirrel/profile.md"
 
+# J5 + boundary tests: >4300-digit env var fails open on reads; 13d vs 15d pins default 14; fenced/duplicate profile lines
+huge_digits=$(python3 -c 'print("9" * 5000)')
+assert_contains "$(SQUIRREL_CHECKPOINT_MAX_AGE_DAYS="$huge_digits" python3 "$runtime" session-list --cwd "$tmp/repo")" '"stale": false' "5000-digit SQUIRREL_CHECKPOINT_MAX_AGE_DAYS fails open on reads"
+assert_contains "$(SQUIRREL_CHECKPOINT_MAX_AGE_DAYS=abc python3 "$runtime" session-show --cwd "$tmp/repo" --session ten-day)" '"stale": false' "non-numeric SQUIRREL_CHECKPOINT_MAX_AGE_DAYS fails open on reads"
+printf '## Doing\nThirteen days\n\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session age-13 --expected missing >"$tmp/age-13.out"
+printf '## Doing\nFifteen days\n\n## Next\nContinue\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session age-15 --expected missing >"$tmp/age-15.out"
+age13_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/age-13.out")
+age15_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/age-15.out")
+python3 - "$age13_path" "$age15_path" <<'PYBOUND'
+import os, sys, time
+now = time.time()
+os.utime(sys.argv[1], (now - 13 * 86400, now - 13 * 86400))
+os.utime(sys.argv[2], (now - 15 * 86400, now - 15 * 86400))
+PYBOUND
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session age-13)" '"stale": false' "13-day checkpoint is fresh under default 14"
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session age-15)" '"stale": true' "15-day checkpoint is stale under default 14"
+cat >"$hygiene_home/.squirrel/profile.md" <<'EOF'
+```md
+checkpoint_max_age_days: 1
+```
+checkpoint_max_age_days: 20
+EOF
+assert_contains "$(python3 "$runtime" session-show --cwd "$tmp/repo" --session age-15)" '"stale": false' "profile parser ignores fenced checkpoint_max_age_days"
+rm -f "$hygiene_home/.squirrel/profile.md"
+
 # CA-02: safe non-destructive session-archive (dry-run read-only, --yes moves expired only, collision disambiguation, fail-closed on invalid max-age & symlinks)
 arch_home="$tmp/archive-home"
 mkdir -p "$arch_home"
 export HOME="$arch_home"
 
-# Dry-run on fresh repo with no checkpoints creates nothing under ~/.squirrel/checkpoints/
+# Dry-run on fresh repo with no checkpoints creates nothing under ~/.squirrel
 dry_empty=$(python3 "$runtime" session-archive --cwd "$tmp/repo")
 assert_contains "$dry_empty" '"dry_run": true' "session-archive defaults to dry-run"
 assert_contains "$dry_empty" '"archived": []' "session-archive dry-run reports empty list on fresh repo"
-assert_file_absent "$arch_home/.squirrel/checkpoints/codex-sessions-v1" "session-archive dry-run is read-only and creates no directories"
+assert_file_absent "$arch_home/.squirrel" "session-archive dry-run is read-only and creates nothing under HOME/.squirrel"
 
 printf '## Doing\nExpired v1\n\n## Next\nArchive me\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session old-sess --expected missing >"$tmp/arch-old.out"
 printf '## Doing\nFresh task\n\n## Next\nKeep me\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session fresh-sess --expected missing >"$tmp/arch-fresh.out"
@@ -536,6 +561,135 @@ coll_dest=$(printf '%s' "$coll_arch" | python3 -c 'import json,sys; print(json.l
 assert_contains "$(cat "$arch_slug_dir/archive/old-sess.md")" "Expired v1" "collision disambiguation preserves first archived file"
 assert_file_exists "$coll_dest" "collision writes disambiguated archive file"
 assert_contains "$(cat "$coll_dest")" "Expired v2" "disambiguated archive file holds second version"
+
+# J2: symlink inside archive/ fails BEFORE moving earlier valid expired checkpoint (zero mutations)
+printf '## Doing\nA expired\n\n## Next\nMove\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session a-zero --expected missing >"$tmp/az.out"
+printf '## Doing\nB expired\n\n## Next\nMove\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session b-zero --expected missing >"$tmp/bz.out"
+az_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/az.out")
+bz_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/bz.out")
+python3 - "$az_path" "$bz_path" <<'PYJ2'
+import os, sys, time
+old = time.time() - 20 * 86400
+for p in sys.argv[1:]:
+    os.utime(p, (old, old))
+PYJ2
+ln -s "$tmp/repo/file" "$arch_slug_dir/archive/b-zero.md"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" --yes >"$tmp/j2.out" 2>&1; then
+  j2_rc=0
+else
+  j2_rc=$?
+fi
+assert_eq "2" "$j2_rc" "session-archive refuses symlinked destination inside archive/"
+assert_file_exists "$az_path" "symlinked archive destination causes zero mutations on earlier sessions"
+assert_file_absent "$arch_slug_dir/archive/a-zero.md" "earlier session was not copied into archive/"
+rm -f "$arch_slug_dir/archive/b-zero.md"
+
+# Hard-link source refusal with zero mutations
+ln "$az_path" "$arch_slug_dir/hardlink-src.md"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" --yes >"$tmp/hl.out" 2>&1; then
+  hl_rc=0
+else
+  hl_rc=$?
+fi
+assert_eq "2" "$hl_rc" "session-archive refuses hard-linked source checkpoint"
+assert_file_exists "$bz_path" "hard-linked source refusal moves nothing"
+rm -f "$arch_slug_dir/hardlink-src.md"
+
+# J3: unlink failure during archive leaves origin st_nlink == 1 (never poisons safe_file)
+j3_res=$(HOME="$arch_home" python3 - "$runtime" "$tmp/repo" "$az_path" <<'PYJ3'
+import argparse, importlib.util, os, pathlib, sys
+spec = importlib.util.spec_from_file_location("sq", sys.argv[1])
+sq = importlib.util.module_from_spec(spec); spec.loader.exec_module(sq)
+orig = os.unlink
+def boom(p):
+    if str(p) == sys.argv[3]:
+        raise PermissionError("simulated unlink fail")
+    return orig(p)
+os.unlink = boom
+try:
+    sq.session_archive(argparse.Namespace(cwd=sys.argv[2], max_age_days=None, yes=True))
+except PermissionError:
+    pass
+finally:
+    os.unlink = orig
+st = pathlib.Path(sys.argv[3]).lstat()
+print(st.st_nlink)
+PYJ3
+)
+assert_eq "1" "$j3_res" "failed unlink during session-archive keeps origin st_nlink == 1"
+rm -f "$az_path" "$bz_path"
+
+# J4: concurrent safe_owned_tree(..., create=True) tolerates FileExistsError race
+j4_res=$(python3 - "$runtime" "$tmp/race-home" <<'PYJ4'
+import importlib.util, os, pathlib, sys, threading
+spec = importlib.util.spec_from_file_location("sq", sys.argv[1])
+sq = importlib.util.module_from_spec(spec); spec.loader.exec_module(sq)
+os.environ["HOME"] = sys.argv[2]
+target = pathlib.Path(sys.argv[2]) / ".squirrel" / "checkpoints" / "codex-sessions-v1" / "proj" / "archive"
+target.parent.mkdir(parents=True, exist_ok=True)
+bar = threading.Barrier(2)
+errs = []
+orig = pathlib.Path.mkdir
+def raced(self, *a, **kw):
+    if self == target:
+        bar.wait(timeout=2)
+    return orig(self, *a, **kw)
+pathlib.Path.mkdir = raced
+def run():
+    try:
+        sq.safe_owned_tree(target, create=True)
+    except Exception as exc:
+        errs.append(repr(exc))
+try:
+    t1 = threading.Thread(target=run); t2 = threading.Thread(target=run)
+    t1.start(); t2.start(); t1.join(); t2.join()
+finally:
+    pathlib.Path.mkdir = orig
+print("ok" if not errs else ",".join(errs))
+PYJ4
+)
+assert_eq "ok" "$j4_res" "concurrent safe_owned_tree create=True handles mkdir race"
+
+# J8: 501 orphan .md.lock files do not starve session-archive or session-list
+j8_home="$tmp/j8-home"
+mkdir -p "$j8_home"
+export HOME="$j8_home"
+printf '## Doing\nStill found\n\n## Next\nArchive\n' | python3 "$runtime" session-write --cwd "$tmp/repo" --session live-target --expected missing >"$tmp/j8.out"
+j8_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$tmp/j8.out")
+python3 - "$j8_path" <<'PYJ8'
+import os, pathlib, sys, time
+p = pathlib.Path(sys.argv[1])
+old = time.time() - 20 * 86400
+os.utime(p, (old, old))
+for i in range(501):
+    (p.parent / f"dead-{i:04d}.md.lock").write_text("")
+PYJ8
+j8_arch=$(python3 "$runtime" session-archive --cwd "$tmp/repo")
+assert_contains "$j8_arch" '"session": "live-target"' "session-archive still finds .md checkpoint past 501 orphan .md.lock files"
+assert_contains "$j8_arch" '"truncated": false' "501 orphan .md.lock files do not prematurely truncate session-archive"
+j8_list=$(python3 "$runtime" session-list --cwd "$tmp/repo")
+assert_contains "$j8_list" '"session": "live-target"' "session-list still finds .md checkpoint past 501 orphan .md.lock files"
+
+# J9 + S1: unreadable/duplicate profile.md fails closed in session-archive with actionable workaround
+printf 'checkpoint_max_age_days: 1\ncheckpoint_max_age_days: 30\n' >"$j8_home/.squirrel/profile.md"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" >"$tmp/s1.out" 2>&1; then
+  s1_rc=0
+else
+  s1_rc=$?
+fi
+assert_eq "2" "$s1_rc" "session-archive fails closed on duplicate checkpoint_max_age_days in profile.md"
+printf 'checkpoint_max_age_days: 7\n' >"$j8_home/.squirrel/profile.md"
+chmod 000 "$j8_home/.squirrel/profile.md"
+if python3 "$runtime" session-archive --cwd "$tmp/repo" >"$tmp/j9.out" 2>&1; then
+  j9_rc=0
+else
+  j9_rc=$?
+fi
+j9_err=$(cat "$tmp/j9.out")
+chmod 600 "$j8_home/.squirrel/profile.md"
+assert_eq "2" "$j9_rc" "session-archive fails closed when profile.md is unreadable"
+assert_contains "$j9_err" "--max-age-days" "unreadable profile.md error suggests --max-age-days workaround"
+assert_contains "$(python3 "$runtime" session-archive --cwd "$tmp/repo" --max-age-days 14)" '"session": "live-target"' "explicit --max-age-days bypasses unreadable profile.md"
 export HOME="$home"
 
 assert_report
