@@ -17,10 +17,34 @@ feature set; this page states the practical consequences plainly, with no hedgin
 ## Antigravity CLI install
 
 ```sh
-sh targets/antigravity/install.sh          # dry-run
-sh targets/antigravity/install.sh --yes    # install GEMINI.md, hooks.json, and ~/.agents/skills/
+sh targets/antigravity/install.sh                        # dry-run
+sh targets/antigravity/install.sh --yes                  # install GEMINI.md, hooks.json, and ~/.agents/skills/
+sh targets/antigravity/install.sh --yes --allow-sandbox  # opt in to minimal sandbox permissions.allow rules
 sh targets/antigravity/install.sh --uninstall --yes
 ```
+
+### Antigravity CLI terminal sandbox (`--allow-sandbox`)
+
+Antigravity CLI's OS-level terminal sandbox (`enableTerminalSandbox: true`, default) blocks `$HOME`
+paths outside the active workspace, so `squirrel.py session-show` and `session-write` fail with
+`Operation not permitted` unless allowlisted. Passing `--yes --allow-sandbox` adds only two
+least-privilege entries to `~/.gemini/antigravity-cli/settings.json` (preserving all other keys,
+refusing symlinks, and revoking only those exact entries on `--uninstall --yes`):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "read_file(<HOME>/.agents/skills/squirrel-checkpoint/squirrel.py)",
+      "write_file(<HOME>/.squirrel/checkpoints)"
+    ]
+  }
+}
+```
+
+Without `--allow-sandbox`, `install.sh --yes` never touches `settings.json`, and `SessionStart`
+injects a one-line notice instructing the assistant not to retry or silently bypass the sandbox if
+`squirrel.py` is denied.
 
 ## Which commands port, and why the other three cannot
 
