@@ -12,7 +12,7 @@ feature set; this page states the practical consequences plainly, with no hedgin
 | Claude Code | output style, `force-for-plugin` | **10** namespaced skills | `SessionStart` hook | `PreToolUse` hook | `stash` + `dig` |
 | Codex | `~/.codex/AGENTS.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | instructed file read only, best-effort | optional session hook on tested CLI; explicit skills remain | manual `squirrel-stash` / `squirrel-dig` |
 | Cursor | `~/.cursor/rules/*.mdc`, `alwaysApply: true` | **2** in `~/.cursor/skills/squirrel-<name>/SKILL.md`, machine-wide, explicit invocation only | no | no | no |
-| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` continuity + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
+| Antigravity CLI | `~/.gemini/config/GEMINI.md` global layer | **8** in `~/.agents/skills/<name>/SKILL.md` | `SessionStart` hook (`~/.gemini/config/hooks.json`) | `SessionStart` continuity + `PostInvocation` stale reminder + explicit skills | manual `squirrel-stash` / `squirrel-dig` |
 
 ## Antigravity CLI install
 
@@ -45,6 +45,31 @@ refusing symlinks, and revoking only those exact entries on `--uninstall --yes`)
 Without `--allow-sandbox`, `install.sh --yes` never touches `settings.json`, and `SessionStart`
 injects a one-line notice instructing the assistant not to retry or silently bypass the sandbox if
 `squirrel.py` is denied.
+
+### Antigravity CLI `PostInvocation` stale-checkpoint check & retention
+
+Verified on `agy` CLI `1.6.1`: `hooks.json` registers both `SessionStart` and `PostInvocation`
+under `"squirrel-mode"` (upgrading older `SessionStart`-only installs cleanly). At end of turn,
+`PostInvocation` evaluates only the current turn (since the last `USER_INPUT`, scanning up to
+16 MB of `transcript_full.jsonl` via a single `O_NOFOLLOW` descriptor) and injects a passive
+one-line reminder via `injectSteps` (`terminationBehavior: ""`, zero extra model calls) when
+`write_file`/`edit_file` edits, `run_command` `git commit`/`merge`/`push`/`mv`/`rm`, or
+`send_message`/`invoke_subagent` calls occurred without a successful checkpoint update for the
+current session. Intermediate tool rounds return `{}` via a bounded reverse-tail fast-path with no
+subprocesses, and symlinked, hard-linked, or unreadable transcripts fail open silently.
+
+Staleness in `squirrel.py` follows `--max-age-days` > `SQUIRREL_CHECKPOINT_MAX_AGE_DAYS` >
+`checkpoint_max_age_days` in `~/.squirrel/profile.md` > `14` (positive integers `>= 1`). Read
+commands (`checkpoint-show`, `session-show`, `session-list`) fail open to the next layer / `14`
+when `profile.md` is missing, malformed, oversized (>4 KB / >64 lines), symlinked, or blocked by
+the terminal sandbox. `session-archive` fails closed (exit `2`) on invalid env/profile values or
+unreadable/symlinked/oversized `profile.md` — including inside Antigravity's default sandbox even
+with `--allow-sandbox`, because its 2-rule allowlist intentionally excludes `~/.squirrel/profile.md`.
+Pass `--max-age-days <N>` or `SQUIRREL_CHECKPOINT_MAX_AGE_DAYS=<N>` to bypass reading `profile.md`.
+Move expired per-session checkpoints (up to 500 matching `.md` files within 5,000 directory
+entries) into `~/.squirrel/checkpoints/codex-sessions-v1/<slug>/archive/` without deletion via
+`python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py session-archive --cwd "$PWD"` (dry-run by
+default; pass `--yes` to move).
 
 ## Which commands port, and why the other three cannot
 
