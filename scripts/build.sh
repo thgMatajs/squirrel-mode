@@ -1408,6 +1408,8 @@ write_codex_agents() {
 # squirrel-mode base rules (Codex)
 
 This block was generated from squirrel-mode defaults. If ~/.squirrel/profile.md exists, read it and let its values override the defaults below, field by field. There is no lifecycle hook on Codex to guarantee this read happens - treat it as best-effort.
+
+If ~/.squirrel/global-rules.md exists and no session hook injected it, read it as best-effort global behavior rules (precedence: harness safety > repository AGENTS.md and current turn > ~/.squirrel/global-rules.md + profile > hoard memories). Manage it only after explicit user confirmation via `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py global-rules --help`.
 BODY
   printf '\n'
   print_defaults_section
@@ -1424,7 +1426,7 @@ write_antigravity_gemini() {
   cat <<'BODY'
 # squirrel-mode base rules (Antigravity)
 
-This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` is loaded at session startup; if it exists and was not loaded, read it and let its values override the defaults below, field by field.
+This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` and `~/.squirrel/global-rules.md` are loaded at session startup; if either exists and was not loaded, read it (precedence: harness safety > repository instructions and current turn > `~/.squirrel/global-rules.md` + profile > hoard memories).
 BODY
   printf '\n'
   print_defaults_section
@@ -1449,6 +1451,8 @@ FRONTMATTER
 # squirrel-mode base rules (Cursor)
 
 Cursor has no profile mechanism, so the defaults below apply as-is and cannot be personalized automatically. To hand-tune them, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
+
+Cursor does not load ~/.squirrel/global-rules.md automatically (precedence: repository rules > global behavior rules > hoard memories); read or manage it manually via `targets/codex/runtime/squirrel.py global-rules --help`.
 BODY
   printf '\n'
   print_defaults_section

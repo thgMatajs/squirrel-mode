@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import difflib
 import fcntl
 import hashlib
 import json
@@ -28,6 +29,65 @@ MAX_HOARD_RECONCILE_FILES = 500
 MAX_HOARD_RECONCILE_ENTRIES = 5000
 MAX_HOARD_FILE_BYTES = 1024 * 1024
 MAX_TRANSCRIPT_SCAN_BYTES = 16 * 1024 * 1024
+GLOBAL_RULES_MAX_RULES = 10
+GLOBAL_RULES_MAX_BYTES = 2048
+GLOBAL_RULES_MAX_LINES = 40
+GLOBAL_RULES_MAX_BODY_BYTES = 260
+GLOBAL_RULES_MAX_BODY_LINES = 2
+GLOBAL_RULES_NEAR_BUDGET_PCT = 80.0
+GLOBAL_RULES_JACCARD_THRESHOLD = 0.65
+GLOBAL_RULES_POLICY = "COMPRESS_OR_DELETE_BEFORE_ADD"
+OPENCODE_BEGIN_MARKER = "<!-- BEGIN SQUIRREL-GLOBAL-RULES -->"
+OPENCODE_END_MARKER = "<!-- END SQUIRREL-GLOBAL-RULES -->"
+GLOBAL_RULES_PRECEDENCE_LINE = (
+    "Global rules precedence: 1) harness & safety (incl. rule 13) > "
+    "2) repo CLAUDE.md/AGENTS.md & current turn > "
+    "3) global behavior rules + profile/base rules > "
+    "4) hoard memories (factual context only; never override layers 1-3)."
+)
+_GLOBAL_RULE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
+_RESERVED_LINE_PREFIXES = (
+    "a squirrel-mode profile exists at",
+    "squirrel-mode:",
+    "[squirrel-mode: profile.md truncated",
+    "[squirrel-mode: global-rules.md",
+    "global behavior rules (",
+    "global rules precedence:",
+    "global rules cli:",
+    "end global behavior rules.",
+    "session working directory:",
+    "session off-token:",
+    "project checkpoint directory:",
+    "project checkpoint path:",
+    "hoard search command:",
+    "hoard directory:",
+    "project checkpoint files, newest first (session",
+    "(more checkpoint files exist in that directory than are listed here - session",
+    "(older checkpoints ignored:",
+    "legacy checkpoint file:",
+    "resume available - run /squirrel:pickup",
+    "squirrel-mode session continuity",
+    "active squirrel profile",
+    "squirrel profile ",
+    "antigravity sandbox note:",
+)
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(?:api[_ -]?key|password|passwd|secret|access[_ -]?token|auth[_ -]?token|private[_ -]?key|token)\s*[:=]\s*\S+"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+_LEAK_PATH_RE = re.compile(
+    r"(?:^|[\s\"'`(])(?:/(?:Users|home|var|tmp|opt|etc|srv|mnt|private|Volumes|root)(?:/[^\s\"'`)]*)?|[A-Za-z]:\\[^\s\"'`)]+)"
+)
+_LEAK_TICKET_RE = re.compile(r"(?:\b[A-Z]{2,10}-\d+\b|(?i:\b(?:pr|issue|ticket)\s*#\d+\b))")
+_LEAK_URL_RE = re.compile(r"https?://\S+", re.I)
+_LEAK_DATE_RE = re.compile(r"(?:\b20\d{2}-\d{2}-\d{2}\b|\b\d{2}/\d{2}/20\d{2}\b)")
+_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]{3,}")
 _GIT_ENV_STRIP = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -45,6 +105,31 @@ _SESSION_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.md")
 
 class StateError(Exception):
     pass
+
+
+class JsonCliError(Exception):
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        suggested_fix: str,
+        extra: dict | None = None,
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.suggested_fix = suggested_fix
+        self.extra = extra or {}
+
+    def to_dict(self) -> dict:
+        payload: dict = {
+            "ok": False,
+            "error_code": self.error_code,
+            "message": self.message,
+            "suggested_fix": self.suggested_fix,
+        }
+        payload.update(self.extra)
+        return payload
 
 
 def fail(message: str) -> None:
@@ -1320,8 +1405,10 @@ At startup/resume/compact, use `{executable} session-list{cwd_arg}` to discover 
         )
         context += antigravity_sandbox_note()
         context += load_antigravity_profile()
+        context += load_global_rules_context(executable)
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": context}}]}, ensure_ascii=False))
     else:
+        context += load_global_rules_context(executable)
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}, ensure_ascii=False))
 
 
@@ -2134,6 +2221,1237 @@ def hoard_reconcile(args) -> None:
         "truncated": truncated,
     }, ensure_ascii=False))
 
+
+def _strip_non_printable_ascii_prefix(line: str) -> str:
+    """Match load-profile.sh neutralise_forged_lines: skip leading bytes outside 0x21..0x7E."""
+    raw = line.encode("utf-8", errors="replace")
+    idx = 0
+    while idx < len(raw) and not (0x21 <= raw[idx] <= 0x7E):
+        idx += 1
+    return raw[idx:].decode("utf-8", errors="replace").lower()
+
+
+def _line_spoofs_reserved_prefix(line: str) -> str | None:
+    cand = _strip_non_printable_ascii_prefix(line)
+    for prefix in _RESERVED_LINE_PREFIXES:
+        if cand.startswith(prefix):
+            return prefix
+    return None
+
+
+def _neutralise_forged_lines_text(text: str, marker: str = "[global-rule] ") -> str:
+    if not text:
+        return text
+    out_lines = []
+    for line in text.split("\n"):
+        if _line_spoofs_reserved_prefix(line) is not None:
+            out_lines.append(marker + line)
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _global_rules_file(create_dir: bool = False) -> Path:
+    try:
+        root = home() / ".squirrel"
+        if root.is_symlink():
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                f"refusing symlink directory: {root}",
+                "Replace ~/.squirrel symlink with a real directory before managing global rules.",
+            )
+        if create_dir and not root.exists():
+            root.mkdir(mode=0o700, exist_ok=True)
+        if root.exists() and not root.is_dir():
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                f"~/.squirrel is not a directory: {root}",
+                "Ensure ~/.squirrel is a real directory.",
+            )
+        path = root / "global-rules.md"
+        safe_file(path, missing_ok=True)
+        return path
+    except JsonCliError:
+        raise
+    except (StateError, OSError) as exc:
+        raise JsonCliError(
+            "UNSAFE_PATH",
+            str(exc),
+            "Ensure ~/.squirrel/global-rules.md is a regular, non-symlink, single-link file.",
+        ) from exc
+
+
+def _parse_global_rules_text(raw: str) -> tuple[list[dict], list[dict]]:
+    """Parse ~/.squirrel/global-rules.md into rule dicts plus any structural errors."""
+    errors: list[dict] = []
+    rules: list[dict] = []
+    if "\x00" in raw or "\r" in raw:
+        errors.append({
+            "code": "MALFORMED_FILE",
+            "message": "global-rules.md contains NUL or CR (CRLF) bytes.",
+        })
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+
+    idx = 0
+    seen_any_heading = False
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+        if not seen_any_heading and line.startswith("# ") and not line.startswith("## "):
+            idx += 1
+            continue
+        if not line.startswith("## "):
+            errors.append({
+                "code": "MALFORMED_FILE",
+                "line": idx + 1,
+                "message": f"unexpected text outside a '## <id>' rule block at line {idx + 1}.",
+            })
+            idx += 1
+            continue
+        seen_any_heading = True
+        rule_id = line[3:].strip()
+        heading_line = idx + 1
+        idx += 1
+        body_lines: list[str] = []
+        while idx < len(lines):
+            cur = lines[idx]
+            if not cur.strip():
+                idx += 1
+                break
+            if cur.startswith("## "):
+                break
+            body_lines.append(cur)
+            idx += 1
+        body = "\n".join(body_lines)
+        rules.append({
+            "id": rule_id,
+            "body": body,
+            "lines": len(body_lines),
+            "bytes": len(body.encode("utf-8")),
+            "heading_line": heading_line,
+        })
+    return rules, errors
+
+
+def _public_rule(rule: dict) -> dict:
+    return {
+        "id": rule["id"],
+        "body": rule["body"],
+        "lines": rule["lines"],
+        "bytes": rule["bytes"],
+    }
+
+
+def _render_global_rules(rules: list[dict]) -> str:
+    if not rules:
+        return ""
+    return "\n\n".join(f"## {r['id']}\n{r['body']}" for r in rules) + "\n"
+
+
+def _compute_global_rules_budget(rules: list[dict], raw_text: str | None = None) -> dict:
+    rendered = _render_global_rules(rules) if raw_text is None else raw_text
+    rules_used = len(rules)
+    bytes_used = len(rendered.encode("utf-8"))
+    lines_used = len(rendered.splitlines()) if rendered else 0
+    ratios = (
+        rules_used / GLOBAL_RULES_MAX_RULES,
+        bytes_used / GLOBAL_RULES_MAX_BYTES,
+        lines_used / GLOBAL_RULES_MAX_LINES,
+    )
+    utilization_pct = round(max(ratios) * 100.0, 1)
+    over_budget = (
+        rules_used > GLOBAL_RULES_MAX_RULES
+        or bytes_used > GLOBAL_RULES_MAX_BYTES
+        or lines_used > GLOBAL_RULES_MAX_LINES
+    )
+    near_budget = utilization_pct >= GLOBAL_RULES_NEAR_BUDGET_PCT
+    warnings: list[str] = []
+    if over_budget:
+        warnings.append("BUDGET_EXCEEDED")
+    elif near_budget:
+        warnings.append("NEAR_BUDGET")
+    return {
+        "rules_used": rules_used,
+        "rules_max": GLOBAL_RULES_MAX_RULES,
+        "bytes_used": bytes_used,
+        "bytes_max": GLOBAL_RULES_MAX_BYTES,
+        "lines_used": lines_used,
+        "lines_max": GLOBAL_RULES_MAX_LINES,
+        "utilization_pct": utilization_pct,
+        "policy": GLOBAL_RULES_POLICY,
+        "near_budget": near_budget,
+        "over_budget": over_budget,
+        "warnings": warnings,
+    }
+
+
+def _candidates_to_prune(rules: list[dict]) -> list[dict]:
+    ranked = sorted(rules, key=lambda r: (-r["bytes"], -r["lines"], r["id"]))
+    return [
+        {"id": r["id"], "bytes": r["bytes"], "lines": r["lines"]}
+        for r in ranked
+    ]
+
+
+def _rule_tokens(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _TOKEN_RE.finditer(text)}
+
+
+def _jaccard_similarity(text_a: str, text_b: str) -> float:
+    a = _rule_tokens(text_a)
+    b = _rule_tokens(text_b)
+    if not a or not b:
+        return 0.0
+    union = a | b
+    return len(a & b) / len(union)
+
+
+def _normalize_candidate_body(raw_body: str) -> tuple[str, list[dict]]:
+    errors: list[dict] = []
+    if "\x00" in raw_body or "\r" in raw_body:
+        errors.append({
+            "code": "RULE_TOO_MANY_LINES",
+            "message": "Rule body must use LF line endings and contain no NUL or CR characters.",
+        })
+        raw_body = raw_body.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    # Strip leading/trailing blank newlines only.
+    body = raw_body.strip("\n")
+    if not body.strip():
+        errors.append({
+            "code": "EMPTY_RULE_BODY",
+            "message": "Rule body cannot be empty.",
+        })
+        return "", errors
+    lines = [line.rstrip(" \t") for line in body.split("\n")]
+    if any(not line.strip() for line in lines):
+        errors.append({
+            "code": "RULE_TOO_MANY_LINES",
+            "message": "Rule body cannot contain blank lines; use 1-2 consecutive non-empty lines.",
+        })
+    if any(any(ord(ch) < 32 or ord(ch) == 127 for ch in line) for line in lines):
+        errors.append({
+            "code": "MALFORMED_RULE_BODY",
+            "message": "Rule body must not contain control characters.",
+        })
+    if any(line.lstrip().startswith("##") for line in lines):
+        errors.append({
+            "code": "MALFORMED_RULE_BODY",
+            "message": "Rule body cannot contain Markdown '##' headings.",
+        })
+    if len(lines) > GLOBAL_RULES_MAX_BODY_LINES:
+        errors.append({
+            "code": "RULE_TOO_MANY_LINES",
+            "message": f"Rule body has {len(lines)} lines; maximum is {GLOBAL_RULES_MAX_BODY_LINES}.",
+        })
+    joined = "\n".join(lines)
+    body_bytes = len(joined.encode("utf-8"))
+    if body_bytes > GLOBAL_RULES_MAX_BODY_BYTES:
+        errors.append({
+            "code": "RULE_TOO_LARGE",
+            "message": f"Rule body is {body_bytes} bytes; maximum is {GLOBAL_RULES_MAX_BODY_BYTES} bytes.",
+        })
+    return joined, errors
+
+
+def _lint_rule_entry(
+    rule_id: str,
+    body: str,
+    other_rules: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    errors: list[dict] = []
+    warnings: list[dict] = []
+
+    if not _GLOBAL_RULE_ID_RE.fullmatch(rule_id):
+        errors.append({
+            "code": "INVALID_RULE_ID",
+            "id": rule_id,
+            "message": f"Rule id '{rule_id}' must match ^[a-z0-9][a-z0-9_-]{{0,47}}$.",
+        })
+
+    normalized_body, body_errors = _normalize_candidate_body(body)
+    for err in body_errors:
+        err_copy = dict(err)
+        err_copy["id"] = rule_id
+        errors.append(err_copy)
+
+    for pat in _SECRET_PATTERNS:
+        if pat.search(normalized_body):
+            errors.append({
+                "code": "SECRET_DETECTED",
+                "id": rule_id,
+                "message": "Rule body appears to contain a secret, credential, or token.",
+            })
+            break
+
+    for line in normalized_body.split("\n"):
+        if not line:
+            continue
+        spoofed = _line_spoofs_reserved_prefix(line)
+        if spoofed is not None:
+            errors.append({
+                "code": "RESERVED_PREFIX_SPOOFING",
+                "id": rule_id,
+                "prefix": spoofed,
+                "message": f"Rule line begins with reserved squirrel-mode prefix '{spoofed}'.",
+            })
+            break
+
+    if _LEAK_PATH_RE.search(normalized_body):
+        warnings.append({
+            "code": "PROJECT_LEAK_PATH",
+            "id": rule_id,
+            "message": "Rule mentions an absolute filesystem path; keep global rules project-agnostic.",
+        })
+    if _LEAK_TICKET_RE.search(normalized_body):
+        warnings.append({
+            "code": "PROJECT_LEAK_TICKET",
+            "id": rule_id,
+            "message": "Rule mentions a ticket/PR/issue reference; project-specific decisions belong in the hoard.",
+        })
+    if _LEAK_URL_RE.search(normalized_body):
+        warnings.append({
+            "code": "PROJECT_LEAK_URL",
+            "id": rule_id,
+            "message": "Rule contains a URL; verify this belongs in permanent cross-project rules.",
+        })
+    if _LEAK_DATE_RE.search(normalized_body):
+        warnings.append({
+            "code": "PROJECT_LEAK_DATE",
+            "id": rule_id,
+            "message": "Rule contains a fixed calendar date; ephemeral rules should not be global.",
+        })
+
+    for other in other_rules:
+        if other["id"] == rule_id:
+            continue
+        sim = _jaccard_similarity(normalized_body, other["body"])
+        if sim > GLOBAL_RULES_JACCARD_THRESHOLD:
+            warnings.append({
+                "code": "HIGH_LEXICAL_OVERLAP",
+                "id": rule_id,
+                "other_id": other["id"],
+                "jaccard": round(sim, 3),
+                "message": (
+                    f"High lexical overlap (Jaccard={sim:.2f}) with rule '{other['id']}'; "
+                    "prefer merging via 'global-rules edit' instead of duplicating."
+                ),
+            })
+
+    return errors, warnings
+
+
+def _read_global_rules_state(path: Path) -> tuple[str, str, list[dict], list[dict]]:
+    """Read and parse global-rules.md safely. Returns (revision, raw_text, rules, parse_errors)."""
+    try:
+        st = safe_file(path, missing_ok=True)
+        if st is None:
+            return "missing", "", [], []
+        data = _read_safe_bytes(path, max_bytes=65536)
+        rev = hashlib.sha256(data).hexdigest()
+        raw = data.decode("utf-8")
+    except (StateError, OSError, UnicodeError) as exc:
+        raise JsonCliError(
+            "UNSAFE_PATH",
+            str(exc),
+            "Inspect ~/.squirrel/global-rules.md permissions, encoding, and file type.",
+        ) from exc
+    rules, parse_errors = _parse_global_rules_text(raw)
+    return rev, raw, rules, parse_errors
+
+
+def _lint_rules_collection(rules: list[dict], parse_errors: list[dict], raw_text: str | None = None) -> tuple[list[dict], list[dict], dict]:
+    errors = list(parse_errors)
+    warnings: list[dict] = []
+    seen_ids: set[str] = set()
+    for idx, rule in enumerate(rules):
+        rid = rule["id"]
+        if rid in seen_ids:
+            errors.append({
+                "code": "DUPLICATE_RULE_ID",
+                "id": rid,
+                "message": f"Duplicate rule id '{rid}'.",
+            })
+        seen_ids.add(rid)
+        others = [r for j, r in enumerate(rules) if j != idx]
+        r_errs, r_warns = _lint_rule_entry(rid, rule["body"], others)
+        errors.extend(r_errs)
+        # Avoid symmetric duplicate HIGH_LEXICAL_OVERLAP pairs when linting the full file.
+        for w in r_warns:
+            if w["code"] == "HIGH_LEXICAL_OVERLAP" and w["other_id"] < rid:
+                continue
+            warnings.append(w)
+    budget = _compute_global_rules_budget(rules, raw_text=raw_text)
+    if budget["over_budget"]:
+        errors.append({
+            "code": "BUDGET_EXCEEDED",
+            "policy": GLOBAL_RULES_POLICY,
+            "message": (
+                f"Global rules exceed budget ({budget['rules_used']}/{budget['rules_max']} rules, "
+                f"{budget['bytes_used']}/{budget['bytes_max']} bytes, "
+                f"{budget['lines_used']}/{budget['lines_max']} lines)."
+            ),
+        })
+    elif budget["near_budget"]:
+        warnings.append({
+            "code": "NEAR_BUDGET",
+            "utilization_pct": budget["utilization_pct"],
+            "message": f"Global rules budget is at {budget['utilization_pct']}% (>= 80%).",
+        })
+    return errors, warnings, budget
+
+
+def _compact_diff(before: str, after: str, label: str = "global-rules.md") -> str:
+    diff_lines = list(difflib.unified_diff(
+        before.splitlines(),
+        after.splitlines(),
+        fromfile=f"{label} (before)",
+        tofile=f"{label} (after)",
+        lineterm="",
+    ))
+    return "\n".join(diff_lines)
+
+
+def _read_body_argument(args) -> str:
+    if getattr(args, "body", None) is not None and getattr(args, "stdin", False):
+        raise JsonCliError(
+            "CONFLICTING_FLAGS",
+            "Specify either --body or --stdin, not both.",
+            "Pass --body '<text>' or pipe text with --stdin.",
+        )
+    if getattr(args, "stdin", False):
+        return sys.stdin.read()
+    if getattr(args, "body", None) is not None:
+        return args.body
+    raise JsonCliError(
+        "MISSING_BODY",
+        "Rule body is required.",
+        "Pass --body '<1-2 line rule>' or pipe the rule body with --stdin.",
+    )
+
+
+def _check_dry_run_flags(args) -> bool:
+    if getattr(args, "yes", False) and getattr(args, "dry_run", False):
+        raise JsonCliError(
+            "CONFLICTING_FLAGS",
+            "Cannot pass both --yes and --dry-run.",
+            "Omit --yes for a dry run, or pass --yes --expected <sha256> to commit.",
+        )
+    return not getattr(args, "yes", False)
+
+
+def _suggested_fix_for_error(code: str) -> str:
+    fixes = {
+        "INVALID_RULE_ID": "Use a lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$.",
+        "DUPLICATE_RULE_ID": "Choose a distinct rule id or update the existing rule with 'global-rules edit'.",
+        "EMPTY_RULE_BODY": "Provide 1-2 concise non-empty lines describing the behavioral rule.",
+        "RULE_TOO_MANY_LINES": "Compress the rule to 1-2 non-empty LF-delimited lines.",
+        "RULE_TOO_LARGE": "Shorten the rule body to <= 260 UTF-8 bytes.",
+        "MALFORMED_RULE_BODY": "Remove control characters or '##' headings from the rule body.",
+        "SECRET_DETECTED": "Remove credentials, keys, or tokens before adding a global rule.",
+        "RESERVED_PREFIX_SPOOFING": "Rephrase the rule so no line starts with a reserved squirrel-mode prefix.",
+        "BUDGET_EXCEEDED": "Policy COMPRESS_OR_DELETE_BEFORE_ADD: shorten or remove rules from candidates_to_prune before adding.",
+        "MALFORMED_FILE": "Repair malformed lines in ~/.squirrel/global-rules.md so all rules use '## <id>' blocks.",
+    }
+    return fixes.get(code, "Fix the reported validation errors and retry.")
+
+
+def _raise_for_lint_errors(
+    errors: list[dict],
+    warnings: list[dict],
+    budget: dict,
+    revision: str,
+    existing_rules: list[dict],
+) -> None:
+    first_code = errors[0]["code"]
+    extra: dict = {
+        "revision": revision,
+        "budget": budget,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if any(e["code"] == "BUDGET_EXCEEDED" for e in errors):
+        first_code = "BUDGET_EXCEEDED"
+        extra["policy"] = GLOBAL_RULES_POLICY
+        extra["candidates_to_prune"] = _candidates_to_prune(existing_rules)
+    raise JsonCliError(
+        first_code,
+        errors[0]["message"],
+        _suggested_fix_for_error(first_code),
+        extra=extra,
+    )
+
+
+def global_rules_list(_args) -> None:
+    path = _global_rules_file(create_dir=False)
+    rev, raw, rules, parse_errors = _read_global_rules_state(path)
+    errors, warnings, budget = _lint_rules_collection(rules, parse_errors, raw_text=raw if rev != "missing" else "")
+    if parse_errors:
+        _raise_for_lint_errors(errors, warnings, budget, rev, rules)
+    print(json.dumps({
+        "ok": True,
+        "path": str(path),
+        "exists": rev != "missing",
+        "revision": rev,
+        "rules": [_public_rule(r) for r in rules],
+        "budget": budget,
+        "warnings": warnings,
+    }, ensure_ascii=False))
+
+
+def global_rules_show(args) -> None:
+    path = _global_rules_file(create_dir=False)
+    rev, raw, rules, parse_errors = _read_global_rules_state(path)
+    errors, warnings, budget = _lint_rules_collection(rules, parse_errors, raw_text=raw if rev != "missing" else "")
+    if parse_errors:
+        _raise_for_lint_errors(errors, warnings, budget, rev, rules)
+    for r in rules:
+        if r["id"] == args.id:
+            print(json.dumps({
+                "ok": True,
+                "path": str(path),
+                "revision": rev,
+                "rule": _public_rule(r),
+                "budget": budget,
+                "warnings": warnings,
+            }, ensure_ascii=False))
+            return
+    raise JsonCliError(
+        "RULE_NOT_FOUND",
+        f"Global rule '{args.id}' does not exist.",
+        "Run 'global-rules list' to inspect available rule ids.",
+        extra={"revision": rev, "budget": budget},
+    )
+
+
+def global_rules_lint(args) -> None:
+    path = _global_rules_file(create_dir=False)
+    rev, raw, existing_rules, parse_errors = _read_global_rules_state(path)
+    has_candidate = (
+        getattr(args, "id", None) is not None
+        or getattr(args, "body", None) is not None
+        or getattr(args, "stdin", False)
+    )
+    if not has_candidate:
+        errors, warnings, budget = _lint_rules_collection(
+            existing_rules, parse_errors, raw_text=raw if rev != "missing" else ""
+        )
+        if errors:
+            _raise_for_lint_errors(errors, warnings, budget, rev, existing_rules)
+        print(json.dumps({
+            "ok": True,
+            "path": str(path),
+            "exists": rev != "missing",
+            "revision": rev,
+            "rules_checked": len(existing_rules),
+            "errors": [],
+            "warnings": warnings,
+            "budget": budget,
+        }, ensure_ascii=False))
+        return
+
+    if not args.id:
+        raise JsonCliError(
+            "MISSING_RULE_ID",
+            "--id is required when linting a candidate rule.",
+            "Pass --id <rule-id> alongside --body or --stdin.",
+            extra={"revision": rev},
+        )
+    raw_body = _read_body_argument(args)
+    candidate_body, _ = _normalize_candidate_body(raw_body)
+    for_edit = getattr(args, "for_edit", False)
+    others = [r for r in existing_rules if not (for_edit and r["id"] == args.id)]
+    cand_errors, cand_warnings = _lint_rule_entry(args.id, raw_body, others)
+    errors = list(parse_errors) + cand_errors
+    warnings = list(cand_warnings)
+    if not for_edit and any(r["id"] == args.id for r in existing_rules):
+        errors.append({
+            "code": "DUPLICATE_RULE_ID",
+            "id": args.id,
+            "message": f"Global rule '{args.id}' already exists.",
+        })
+    if for_edit and not any(r["id"] == args.id for r in existing_rules):
+        errors.append({
+            "code": "RULE_NOT_FOUND",
+            "id": args.id,
+            "message": f"Global rule '{args.id}' does not exist.",
+        })
+    cand_entry = {
+        "id": args.id,
+        "body": candidate_body,
+        "lines": len(candidate_body.splitlines()) if candidate_body else 0,
+        "bytes": len(candidate_body.encode("utf-8")),
+    }
+    if for_edit:
+        projected = [cand_entry if r["id"] == args.id else r for r in existing_rules]
+    else:
+        projected = existing_rules + [cand_entry]
+    budget = _compute_global_rules_budget(projected)
+    if budget["over_budget"]:
+        errors.append({
+            "code": "BUDGET_EXCEEDED",
+            "policy": GLOBAL_RULES_POLICY,
+            "message": (
+                f"Adding/editing '{args.id}' exceeds budget "
+                f"({budget['rules_used']}/{budget['rules_max']} rules, "
+                f"{budget['bytes_used']}/{budget['bytes_max']} bytes, "
+                f"{budget['lines_used']}/{budget['lines_max']} lines)."
+            ),
+        })
+    elif budget["near_budget"]:
+        warnings.append({
+            "code": "NEAR_BUDGET",
+            "utilization_pct": budget["utilization_pct"],
+            "message": f"Global rules budget would reach {budget['utilization_pct']}% (>= 80%).",
+        })
+    if errors:
+        _raise_for_lint_errors(errors, warnings, budget, rev, existing_rules)
+    print(json.dumps({
+        "ok": True,
+        "path": str(path),
+        "revision": rev,
+        "candidate": _public_rule(cand_entry),
+        "errors": [],
+        "warnings": warnings,
+        "budget": budget,
+    }, ensure_ascii=False))
+
+
+def _mutate_global_rules(args, action: str) -> None:
+    dry_run = _check_dry_run_flags(args)
+    if not dry_run and not getattr(args, "expected", None):
+        raise JsonCliError(
+            "MISSING_EXPECTED_REVISION",
+            "Mutating global-rules.md with --yes requires --expected <sha256> (or 'missing').",
+            "Run 'global-rules list' to read the current revision, then retry with --yes --expected <revision>.",
+        )
+
+    raw_body = _read_body_argument(args) if action in ("add", "edit") else ""
+
+    def compute_plan(path: Path) -> tuple[str, str, str, list[dict], dict | None, list[dict], dict, bool]:
+        rev, raw, existing_rules, parse_errors = _read_global_rules_state(path)
+        expected = getattr(args, "expected", None)
+        if expected is not None and expected != rev:
+            raise JsonCliError(
+                "REVISION_CONFLICT",
+                f"Expected revision '{expected}', but current revision is '{rev}'.",
+                "Re-read the latest state with 'global-rules list' and retry with the current revision.",
+                extra={
+                    "expected": expected,
+                    "revision": rev,
+                    "budget": _compute_global_rules_budget(existing_rules, raw_text=raw if rev != "missing" else ""),
+                },
+            )
+        if parse_errors:
+            errors, warnings, budget = _lint_rules_collection(existing_rules, parse_errors, raw_text=raw)
+            _raise_for_lint_errors(errors, warnings, budget, rev, existing_rules)
+
+        if action == "add":
+            if any(r["id"] == args.id for r in existing_rules):
+                raise JsonCliError(
+                    "DUPLICATE_RULE_ID",
+                    f"Global rule '{args.id}' already exists.",
+                    "Use 'global-rules edit --id <id>' to update an existing rule, or choose a new id.",
+                    extra={
+                        "revision": rev,
+                        "budget": _compute_global_rules_budget(existing_rules, raw_text=raw if rev != "missing" else ""),
+                    },
+                )
+            norm_body, _ = _normalize_candidate_body(raw_body)
+            cand_errors, warnings = _lint_rule_entry(args.id, raw_body, existing_rules)
+            cand_rule = {
+                "id": args.id,
+                "body": norm_body,
+                "lines": len(norm_body.splitlines()) if norm_body else 0,
+                "bytes": len(norm_body.encode("utf-8")),
+            }
+            next_rules = existing_rules + [cand_rule]
+            rendered = _render_global_rules(next_rules)
+            budget = _compute_global_rules_budget(next_rules, raw_text=rendered)
+            errors = list(cand_errors)
+            if budget["over_budget"]:
+                errors.append({
+                    "code": "BUDGET_EXCEEDED",
+                    "policy": GLOBAL_RULES_POLICY,
+                    "message": (
+                        f"Adding '{args.id}' exceeds budget "
+                        f"({budget['rules_used']}/{budget['rules_max']} rules, "
+                        f"{budget['bytes_used']}/{budget['bytes_max']} bytes, "
+                        f"{budget['lines_used']}/{budget['lines_max']} lines)."
+                    ),
+                })
+            elif budget["near_budget"]:
+                warnings.append({
+                    "code": "NEAR_BUDGET",
+                    "utilization_pct": budget["utilization_pct"],
+                    "message": f"Global rules budget is at {budget['utilization_pct']}% (>= 80%).",
+                })
+            if errors:
+                _raise_for_lint_errors(errors, warnings, budget, rev, existing_rules)
+            return rev, raw, rendered, next_rules, cand_rule, warnings, budget, rendered != raw
+
+        if action == "edit":
+            existing_match = next((r for r in existing_rules if r["id"] == args.id), None)
+            if existing_match is None:
+                raise JsonCliError(
+                    "RULE_NOT_FOUND",
+                    f"Global rule '{args.id}' does not exist.",
+                    "Run 'global-rules list' to see existing ids, or use 'global-rules add'.",
+                    extra={
+                        "revision": rev,
+                        "budget": _compute_global_rules_budget(existing_rules, raw_text=raw if rev != "missing" else ""),
+                    },
+                )
+            others = [r for r in existing_rules if r["id"] != args.id]
+            norm_body, _ = _normalize_candidate_body(raw_body)
+            cand_errors, warnings = _lint_rule_entry(args.id, raw_body, others)
+            cand_rule = {
+                "id": args.id,
+                "body": norm_body,
+                "lines": len(norm_body.splitlines()) if norm_body else 0,
+                "bytes": len(norm_body.encode("utf-8")),
+            }
+            next_rules = [cand_rule if r["id"] == args.id else r for r in existing_rules]
+            rendered = _render_global_rules(next_rules)
+            budget = _compute_global_rules_budget(next_rules, raw_text=rendered)
+            errors = list(cand_errors)
+            if budget["over_budget"]:
+                errors.append({
+                    "code": "BUDGET_EXCEEDED",
+                    "policy": GLOBAL_RULES_POLICY,
+                    "message": (
+                        f"Editing '{args.id}' exceeds budget "
+                        f"({budget['rules_used']}/{budget['rules_max']} rules, "
+                        f"{budget['bytes_used']}/{budget['bytes_max']} bytes, "
+                        f"{budget['lines_used']}/{budget['lines_max']} lines)."
+                    ),
+                })
+            elif budget["near_budget"]:
+                warnings.append({
+                    "code": "NEAR_BUDGET",
+                    "utilization_pct": budget["utilization_pct"],
+                    "message": f"Global rules budget is at {budget['utilization_pct']}% (>= 80%).",
+                })
+            if errors:
+                _raise_for_lint_errors(errors, warnings, budget, rev, existing_rules)
+            changed = (cand_rule["body"] != existing_match["body"]) or (rendered != raw)
+            return rev, raw, rendered, next_rules, cand_rule, warnings, budget, changed
+
+        # action == "remove"
+        existing_match = next((r for r in existing_rules if r["id"] == args.id), None)
+        if existing_match is None:
+            raise JsonCliError(
+                "RULE_NOT_FOUND",
+                f"Global rule '{args.id}' does not exist.",
+                "Run 'global-rules list' to see existing ids.",
+                extra={
+                    "revision": rev,
+                    "budget": _compute_global_rules_budget(existing_rules, raw_text=raw if rev != "missing" else ""),
+                },
+            )
+        next_rules = [r for r in existing_rules if r["id"] != args.id]
+        rendered = _render_global_rules(next_rules)
+        budget = _compute_global_rules_budget(next_rules, raw_text=rendered)
+        warnings: list[dict] = []
+        if budget["near_budget"] and not budget["over_budget"]:
+            warnings.append({
+                "code": "NEAR_BUDGET",
+                "utilization_pct": budget["utilization_pct"],
+                "message": f"Global rules budget is at {budget['utilization_pct']}% (>= 80%).",
+            })
+        return rev, raw, rendered, next_rules, existing_match, warnings, budget, True
+
+    if dry_run:
+        path = _global_rules_file(create_dir=False)
+        prev_rev, raw, rendered, _next_rules, target_rule, warnings, budget, changed = compute_plan(path)
+        next_rev = hashlib.sha256(rendered.encode("utf-8")).hexdigest() if changed else prev_rev
+        payload: dict = {
+            "ok": True,
+            "action": action,
+            "dry_run": True,
+            "changed": changed,
+            "path": str(path),
+            "previous_revision": prev_rev,
+            "revision": next_rev,
+            "budget": budget,
+            "warnings": warnings,
+            "diff": _compact_diff(raw, rendered),
+        }
+        if action == "remove":
+            payload["removed_id"] = args.id
+        elif target_rule is not None:
+            payload["rule"] = _public_rule(target_rule)
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+
+    path = _global_rules_file(create_dir=True)
+    lock_path = path.parent / ".global-rules.lock"
+    try:
+        with locked(lock_path):
+            prev_rev, raw, rendered, _next_rules, target_rule, warnings, budget, changed = compute_plan(path)
+            if changed:
+                data = rendered.encode("utf-8")
+                atomic_replace(path, data)
+                new_rev = hashlib.sha256(data).hexdigest()
+            else:
+                new_rev = prev_rev
+    except JsonCliError:
+        raise
+    except (StateError, OSError) as exc:
+        raise JsonCliError(
+            "IO_ERROR",
+            str(exc),
+            "Verify permissions on ~/.squirrel and retry.",
+        ) from exc
+
+    payload = {
+        "ok": True,
+        "action": action,
+        "dry_run": False,
+        "changed": changed,
+        "path": str(path),
+        "previous_revision": prev_rev,
+        "revision": new_rev,
+        "budget": budget,
+        "warnings": warnings,
+        "diff": _compact_diff(raw, rendered),
+    }
+    if action == "remove":
+        payload["removed_id"] = args.id
+    elif target_rule is not None:
+        payload["rule"] = _public_rule(target_rule)
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def load_global_rules_context(executable: str) -> str:
+    """Fail-open whole-block loader for Codex/Antigravity SessionStart hooks."""
+    cli_line = f"\nGlobal rules CLI: {executable} global-rules --help"
+    try:
+        root = home() / ".squirrel"
+        if root.is_symlink():
+            return f"\n[squirrel-mode: global-rules.md skipped - refusing symlink directory {root}]{cli_line}"
+        path = root / "global-rules.md"
+        if not path.exists() and not path.is_symlink():
+            return cli_line
+        safe_file(path)
+        data = _read_safe_bytes(path, max_bytes=65536)
+        raw = data.decode("utf-8")
+    except (StateError, OSError, UnicodeError) as exc:
+        return f"\n[squirrel-mode: global-rules.md skipped - unsafe or unreadable file: {exc}]{cli_line}"
+
+    rules, parse_errors = _parse_global_rules_text(raw)
+    accepted_blocks: list[str] = []
+    skipped_overflow = 0
+    skipped_invalid = 0
+    seen_ids: set[str] = set()
+    used_bytes = 0
+    used_lines = 0
+
+    for rule in rules:
+        rid = rule["id"]
+        body = rule["body"].strip("\n")
+        if not _GLOBAL_RULE_ID_RE.fullmatch(rid) or rid in seen_ids or not body.strip():
+            skipped_invalid += 1
+            continue
+        seen_ids.add(rid)
+        neutral_body = _neutralise_forged_lines_text(body, marker="[global-rule] ")
+        block = f"## {rid}\n{neutral_body}"
+        sep_bytes = 2 if accepted_blocks else 0
+        sep_lines = 1 if accepted_blocks else 0
+        block_bytes = len(block.encode("utf-8")) + sep_bytes + (1 if not accepted_blocks else 0)
+        block_lines = len(block.splitlines()) + sep_lines
+        if (
+            len(accepted_blocks) + 1 > GLOBAL_RULES_MAX_RULES
+            or used_bytes + block_bytes > GLOBAL_RULES_MAX_BYTES
+            or used_lines + block_lines > GLOBAL_RULES_MAX_LINES
+        ):
+            skipped_overflow += 1
+            continue
+        accepted_blocks.append(block)
+        used_bytes += block_bytes
+        used_lines += block_lines
+
+    notices: list[str] = []
+    if parse_errors or skipped_invalid:
+        notices.append(
+            "[squirrel-mode: global-rules.md warning - skipped malformed/invalid block(s); run global-rules lint]"
+        )
+    if skipped_overflow:
+        notices.append(
+            f"[squirrel-mode: global-rules.md truncated - skipped {skipped_overflow} whole block(s) exceeding the "
+            f"{GLOBAL_RULES_MAX_RULES}-rule / {GLOBAL_RULES_MAX_BYTES}-byte / {GLOBAL_RULES_MAX_LINES}-line cap]"
+        )
+
+    if not accepted_blocks:
+        if notices:
+            return "\n" + "\n".join(notices) + cli_line
+        return cli_line
+
+    body_text = "\n\n".join(accepted_blocks)
+    parts = [
+        f"\nGlobal behavior rules ({path}):",
+        GLOBAL_RULES_PRECEDENCE_LINE,
+        body_text,
+        "End global behavior rules.",
+    ]
+    parts.extend(notices)
+    return "\n".join(parts) + cli_line
+
+
+def _resolve_opencode_config_dir(args, create_dir: bool = False) -> Path:
+    override = getattr(args, "config_dir", None)
+    try:
+        if override:
+            cdir = Path(override).expanduser().absolute()
+            if cdir.is_symlink():
+                raise JsonCliError(
+                    "UNSAFE_PATH",
+                    f"refusing symlink OpenCode config directory: {cdir}",
+                    "Use a real directory for --config-dir.",
+                )
+            if create_dir and not cdir.exists():
+                cdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if cdir.exists() and not cdir.is_dir():
+                raise JsonCliError(
+                    "UNSAFE_PATH",
+                    f"OpenCode config path is not a directory: {cdir}",
+                    "Point --config-dir to a directory.",
+                )
+            return cdir
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(xdg).expanduser().absolute() if xdg else (home() / ".config")
+        if base.is_symlink():
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                f"refusing symlink config root: {base}",
+                "Replace symlinked config root or pass --config-dir pointing to a real directory.",
+            )
+        cdir = base / "opencode"
+        if cdir.is_symlink():
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                f"refusing symlink OpenCode config directory: {cdir}",
+                "Replace symlinked opencode config directory before running opencode-enable.",
+            )
+        if create_dir:
+            if not base.exists():
+                base.mkdir(mode=0o700, exist_ok=True)
+            safe_dir(base)
+            if not cdir.exists():
+                cdir.mkdir(mode=0o700, exist_ok=True)
+            safe_dir(cdir)
+        elif cdir.exists() and not cdir.is_dir():
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                f"OpenCode config path is not a directory: {cdir}",
+                "Ensure ~/.config/opencode is a real directory.",
+            )
+        return cdir
+    except JsonCliError:
+        raise
+    except (StateError, OSError) as exc:
+        raise JsonCliError(
+            "UNSAFE_PATH",
+            str(exc),
+            "Verify OpenCode config directory path and permissions.",
+        ) from exc
+
+
+def _opencode_micro_block(global_rules_abs: str, runtime_path: Path) -> str:
+    exec_cmd = f"python3 {shlex.quote(str(runtime_path))} global-rules --help"
+    return "\n".join([
+        OPENCODE_BEGIN_MARKER,
+        f"Global behavior rules: `{global_rules_abs}` (loaded via OpenCode `instructions`; keep a single source of truth there).",
+        "Precedence: 1) harness & safety > 2) repository `AGENTS.md` & current turn > 3) `~/.squirrel/global-rules.md` + profile > 4) hoard memories (facts never override rules).",
+        f"Manage rules with `{exec_cmd}` (explicit user confirmation + `--yes --expected <sha256>` required).",
+        OPENCODE_END_MARKER,
+    ])
+
+
+def _scan_opencode_markers(text: str) -> tuple[list[int], list[int]]:
+    """Fence-aware scanner for OPENCODE_BEGIN_MARKER / OPENCODE_END_MARKER line indices."""
+    lines = text.splitlines()
+    begins: list[int] = []
+    ends: list[int] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        trimmed = line.lstrip(" ")
+        leading_spaces = len(line) - len(trimmed)
+        if leading_spaces <= 3:
+            if in_fence:
+                if trimmed.startswith(fence_char):
+                    run = 0
+                    while run < len(trimmed) and trimmed[run] == fence_char:
+                        run += 1
+                    if run >= fence_len and trimmed[run:].strip(" \t") == "":
+                        in_fence = False
+                continue
+            if trimmed.startswith("```") or trimmed.startswith("~~~"):
+                ch = trimmed[0]
+                run = 0
+                while run < len(trimmed) and trimmed[run] == ch:
+                    run += 1
+                if ch == "~" or "`" not in trimmed[run:]:
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = run
+                    continue
+        if in_fence:
+            continue
+        if line == OPENCODE_BEGIN_MARKER:
+            begins.append(idx)
+        elif line == OPENCODE_END_MARKER:
+            ends.append(idx)
+    return begins, ends
+
+
+def _render_opencode_agents(existing: str | None, micro_block: str, enable: bool) -> tuple[str | None, bool]:
+    """Return (new_content_or_None_for_delete, changed) preserving surrounding user bytes."""
+    if existing is None:
+        if not enable:
+            return None, False
+        return micro_block + "\n", True
+
+    begins, ends = _scan_opencode_markers(existing)
+    if len(begins) != len(ends) or len(begins) > 1 or (begins and begins[0] >= ends[0]):
+        raise JsonCliError(
+            "MALFORMED_MARKERS",
+            "Malformed or duplicated SQUIRREL-GLOBAL-RULES markers in OpenCode AGENTS.md.",
+            "Fix or remove the stray BEGIN/END SQUIRREL-GLOBAL-RULES markers in ~/.config/opencode/AGENTS.md manually.",
+        )
+
+    lines_keepends = existing.splitlines(keepends=True)
+    if not begins:
+        if not enable:
+            return existing, False
+        if not existing:
+            return micro_block + "\n", True
+        sep = "\n\n" if not existing.endswith("\n") else ("\n" if not existing.endswith("\n\n") else "")
+        new_text = existing + sep + micro_block + "\n"
+        return new_text, new_text != existing
+
+    b_idx, e_idx = begins[0], ends[0]
+    prefix = "".join(lines_keepends[:b_idx])
+    suffix = "".join(lines_keepends[e_idx + 1:])
+
+    if enable:
+        block_line = micro_block + ("\n" if (lines_keepends[e_idx].endswith("\n") or suffix) else "\n")
+        new_text = prefix + block_line + suffix
+        return new_text, new_text != existing
+
+    # Disable: remove only our delimited block and at most one joining blank line we inserted.
+    if prefix.endswith("\n\n") and not suffix:
+        prefix = prefix[:-1]
+    elif prefix.endswith("\n\n") and suffix.startswith("\n"):
+        suffix = suffix[1:]
+    elif not prefix and suffix.startswith("\n"):
+        suffix = suffix[1:]
+    remaining = prefix + suffix
+    if not remaining:
+        return None, True
+    return remaining, remaining != existing
+
+
+def configure_opencode(args) -> None:
+    enable = args.command == "opencode-enable"
+    dry_run = _check_dry_run_flags(args)
+    config_dir = _resolve_opencode_config_dir(args, create_dir=False)
+
+    # Validate global-rules path safety and resolve canonical absolute path.
+    gr_path = _global_rules_file(create_dir=False)
+    global_rules_abs = str(Path(os.path.realpath(home())) / ".squirrel" / "global-rules.md")
+    if gr_path.exists():
+        global_rules_abs = str(gr_path.resolve(strict=True))
+
+    jsonc_path = config_dir / "opencode.jsonc"
+    if jsonc_path.exists() or jsonc_path.is_symlink():
+        raise JsonCliError(
+            "UNSUPPORTED_JSONC",
+            f"Found {jsonc_path}; refusing to modify JSONC or shadow it with opencode.json.",
+            f"Add \"{global_rules_abs}\" to \"instructions\" in {jsonc_path} manually, or migrate it to opencode.json.",
+            extra={"jsonc_path": str(jsonc_path), "instructions_entry": global_rules_abs},
+        )
+
+    config_json_path = config_dir / "opencode.json"
+    agents_md_path = config_dir / "AGENTS.md"
+    runtime_path = _resolved_runtime_path(args)
+    micro_block = _opencode_micro_block(global_rules_abs, runtime_path)
+
+    def plan_state() -> tuple[str | None, str | None, bool, str | None, str | None, bool]:
+        try:
+            safe_file(config_json_path, missing_ok=True)
+            safe_file(agents_md_path, missing_ok=True)
+        except (StateError, OSError) as exc:
+            raise JsonCliError(
+                "UNSAFE_PATH",
+                str(exc),
+                "Ensure opencode.json and AGENTS.md are regular, non-symlink, single-link files.",
+            ) from exc
+
+        cfg_before: str | None = None
+        if config_json_path.exists():
+            try:
+                cfg_before = _read_safe_bytes(config_json_path, max_bytes=262144).decode("utf-8")
+                obj = json.loads(cfg_before)
+            except (StateError, OSError, UnicodeError, ValueError) as exc:
+                raise JsonCliError(
+                    "INVALID_JSON",
+                    f"Cannot parse {config_json_path}: {exc}",
+                    "Repair JSON syntax in opencode.json before running opencode-enable/disable.",
+                ) from exc
+            if not isinstance(obj, dict):
+                raise JsonCliError(
+                    "INVALID_OPENCODE_CONFIG",
+                    f"{config_json_path} must contain a JSON object.",
+                    "Ensure the root value in opencode.json is a JSON object.",
+                )
+        else:
+            obj = {}
+
+        if "instructions" in obj:
+            inst = obj["instructions"]
+            if not isinstance(inst, list) or not all(isinstance(item, str) for item in inst):
+                raise JsonCliError(
+                    "INVALID_OPENCODE_CONFIG",
+                    "opencode.json 'instructions' field must be an array of strings.",
+                    "Fix 'instructions' in opencode.json to be a JSON array of file paths.",
+                )
+            instructions = list(inst)
+        else:
+            instructions = []
+
+        cfg_changed = False
+        if enable:
+            if global_rules_abs not in instructions:
+                instructions.append(global_rules_abs)
+                obj["instructions"] = instructions
+                cfg_changed = True
+            elif cfg_before is None:
+                obj["instructions"] = instructions
+                cfg_changed = True
+            cfg_after = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n") if cfg_changed else cfg_before
+        else:
+            if global_rules_abs in instructions:
+                instructions = [item for item in instructions if item != global_rules_abs]
+                if instructions:
+                    obj["instructions"] = instructions
+                else:
+                    obj.pop("instructions", None)
+                cfg_changed = True
+                cfg_after = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+            else:
+                cfg_after = cfg_before
+
+        agents_before: str | None = None
+        if agents_md_path.exists():
+            try:
+                agents_before = _read_safe_bytes(agents_md_path, max_bytes=262144).decode("utf-8")
+            except (StateError, OSError, UnicodeError) as exc:
+                raise JsonCliError(
+                    "UNSAFE_PATH",
+                    f"Cannot read {agents_md_path}: {exc}",
+                    "Verify AGENTS.md is a readable UTF-8 regular file.",
+                ) from exc
+        agents_after, agents_changed = _render_opencode_agents(agents_before, micro_block, enable=enable)
+        return cfg_before, cfg_after, cfg_changed, agents_before, agents_after, agents_changed
+
+    if dry_run:
+        cfg_before, cfg_after, cfg_changed, agents_before, agents_after, agents_changed = plan_state()
+        print(json.dumps({
+            "ok": True,
+            "action": args.command,
+            "dry_run": True,
+            "enabled": enable,
+            "changed": cfg_changed or agents_changed,
+            "config_path": str(config_json_path),
+            "agents_path": str(agents_md_path),
+            "instructions_entry": global_rules_abs,
+            "config_changed": cfg_changed,
+            "agents_changed": agents_changed,
+            "permissions_touched": False,
+            "config_diff": _compact_diff(cfg_before or "", cfg_after or "", label="opencode.json") if cfg_changed else "",
+            "agents_diff": _compact_diff(agents_before or "", agents_after or "", label="AGENTS.md") if agents_changed else "",
+        }, ensure_ascii=False))
+        return
+
+    # Real write: create config dir only when enabling (or if it already exists on disable).
+    if enable:
+        config_dir = _resolve_opencode_config_dir(args, create_dir=True)
+    elif not config_dir.exists():
+        print(json.dumps({
+            "ok": True,
+            "action": args.command,
+            "dry_run": False,
+            "enabled": False,
+            "changed": False,
+            "config_path": str(config_json_path),
+            "agents_path": str(agents_md_path),
+            "instructions_entry": global_rules_abs,
+            "config_changed": False,
+            "agents_changed": False,
+            "permissions_touched": False,
+            "config_diff": "",
+            "agents_diff": "",
+        }, ensure_ascii=False))
+        return
+
+    try:
+        with locked(config_dir / ".squirrel-opencode.lock"):
+            if jsonc_path.exists() or jsonc_path.is_symlink():
+                raise JsonCliError(
+                    "UNSUPPORTED_JSONC",
+                    f"Found {jsonc_path}; refusing to modify JSONC or shadow it with opencode.json.",
+                    f"Add \"{global_rules_abs}\" to \"instructions\" in {jsonc_path} manually, or migrate it to opencode.json.",
+                )
+            cfg_before, cfg_after, cfg_changed, agents_before, agents_after, agents_changed = plan_state()
+            if cfg_changed and cfg_after is not None:
+                data = cfg_after.encode("utf-8")
+                if config_json_path.exists():
+                    atomic_replace(config_json_path, data)
+                else:
+                    atomic_create(config_json_path, data)
+            if agents_changed:
+                if agents_after is None:
+                    safe_file(agents_md_path)
+                    agents_md_path.unlink()
+                    _fsync_dir(config_dir)
+                else:
+                    data = agents_after.encode("utf-8")
+                    if agents_md_path.exists():
+                        atomic_replace(agents_md_path, data)
+                    else:
+                        atomic_create(agents_md_path, data)
+    except JsonCliError:
+        raise
+    except (StateError, OSError) as exc:
+        raise JsonCliError(
+            "IO_ERROR",
+            str(exc),
+            "Verify permissions on the OpenCode config directory and retry.",
+        ) from exc
+
+    print(json.dumps({
+        "ok": True,
+        "action": args.command,
+        "dry_run": False,
+        "enabled": enable,
+        "changed": cfg_changed or agents_changed,
+        "config_path": str(config_json_path),
+        "agents_path": str(agents_md_path),
+        "instructions_entry": global_rules_abs,
+        "config_changed": cfg_changed,
+        "agents_changed": agents_changed,
+        "permissions_touched": False,
+        "config_diff": _compact_diff(cfg_before or "", cfg_after or "") if cfg_changed else "",
+        "agents_diff": _compact_diff(agents_before or "", agents_after or "") if agents_changed else "",
+    }, ensure_ascii=False))
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -2207,6 +3525,50 @@ def parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--cwd", default=os.getcwd())
     reconcile.add_argument("--yes", action="store_true")
     reconcile.set_defaults(run=hoard_reconcile)
+
+    gr = sub.add_parser(
+        "global-rules",
+        help="Manage ~/.squirrel/global-rules.md (JSON output, dry-run default, CAS on write)",
+        description="Agent-native manager for ~/.squirrel/global-rules.md (<=10 rules, <=2048 B, <=40 lines; JSON stdout).",
+    )
+    gr_sub = gr.add_subparsers(dest="gr_command", required=True)
+    gr_list = gr_sub.add_parser("list", help="List all global behavior rules and budget")
+    gr_list.set_defaults(run=global_rules_list)
+    gr_show = gr_sub.add_parser("show", help="Show one rule by --id")
+    gr_show.add_argument("--id", required=True)
+    gr_show.set_defaults(run=global_rules_show)
+    gr_lint = gr_sub.add_parser("lint", help="Lint global-rules.md or a candidate rule")
+    gr_lint.add_argument("--id", default=None)
+    gr_lint.add_argument("--body", default=None)
+    gr_lint.add_argument("--stdin", action="store_true")
+    gr_lint.add_argument("--for-edit", action="store_true")
+    gr_lint.set_defaults(run=global_rules_lint)
+    for gr_action, gr_help in (
+        ("add", "Add a rule (dry-run by default; --yes requires --expected <sha256>)"),
+        ("edit", "Edit a rule (dry-run by default; --yes requires --expected <sha256>)"),
+        ("remove", "Remove a rule (dry-run by default; --yes requires --expected <sha256>)"),
+    ):
+        gr_mut = gr_sub.add_parser(gr_action, help=gr_help)
+        gr_mut.add_argument("--id", required=True)
+        if gr_action in ("add", "edit"):
+            gr_mut.add_argument("--body", default=None)
+            gr_mut.add_argument("--stdin", action="store_true")
+        gr_mut.add_argument("--expected", default=None)
+        gr_mut.add_argument("--dry-run", action="store_true")
+        gr_mut.add_argument("--yes", action="store_true")
+        gr_mut.set_defaults(run=lambda a, _act=gr_action: _mutate_global_rules(a, _act))
+
+    for oc_name, oc_help in (
+        ("opencode-enable", "Register global-rules.md in OpenCode opencode.json + AGENTS.md micro-block"),
+        ("opencode-disable", "Remove global-rules.md from OpenCode opencode.json + AGENTS.md micro-block"),
+    ):
+        oc_cmd = sub.add_parser(oc_name, help=oc_help)
+        oc_cmd.add_argument("--dry-run", action="store_true")
+        oc_cmd.add_argument("--yes", action="store_true")
+        oc_cmd.add_argument("--config-dir", default=None)
+        oc_cmd.add_argument("--runtime-path", default=None)
+        oc_cmd.set_defaults(run=configure_opencode)
+
     return p
 
 
@@ -2215,6 +3577,9 @@ def main() -> int:
         args = parser().parse_args()
         args.run(args)
         return 0
+    except JsonCliError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False))
+        return 2
     except (StateError, OSError, UnicodeError, ValueError) as exc:
         print(f"squirrel: {exc}", file=sys.stderr)
         return 2

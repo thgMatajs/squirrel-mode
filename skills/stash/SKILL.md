@@ -9,8 +9,10 @@ disable-model-invocation: true
 
 ## Decide the layer first
 
-- **`global/`** - something true about how this user works, or a mistake that would repeat in any project. "Run the test suite before committing." "Prefers one option, not three."
+- **`global/`** - a durable factual memory about how this user works, or a mistake that would repeat in any project. "Run the test suite before committing." "Prefers one option, not three."
 - **`projects/<slug>/`** - something true about this repository and no other. A decision taken here, a bug that bit here, a convention this codebase follows.
+
+**Separate from global behavior rules:** permanent cross-project working rules that must load automatically in every session do not live in the hoard - they belong in `~/.squirrel/global-rules.md`, managed only after explicit user confirmation via the `Global rules CLI:` command (`global-rules --help`). Never store a project decision as a global behavior rule without explicit user review of scope, and never expect any hoard frontmatter field to act as a global prompt.
 
 `<slug>` is the directory name already present in the `Project checkpoint path:` line injected at the start of this session: it is the component between `checkpoints/` and the filename. Use that exact string. Do not compute a slug yourself - a value you derive can disagree with the one every other part of squirrel-mode uses, and the disagreement is silent.
 

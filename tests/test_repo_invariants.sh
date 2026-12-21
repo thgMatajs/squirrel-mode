@@ -228,12 +228,13 @@ scratch_before=$(scratch_snapshot)
 #             skills/pickup/SKILL.md's "Done log entries" / "drop an entry that repeats one you
 #             already have" (shipped, correct, about the checkpoint), and docs/RESEARCH.md's
 #             citation entries. NOT CAUGHT: "entry" used for a memory.
-#           - "fact" (Memory) — glossary-cost fact: 9 hits across 3 in-scope files, and the decisive
+#           - "fact" (Memory) — glossary-cost fact: 17 hits across 5 in-scope files, and the decisive
 #             ones are shipped skill text: skills/stash/SKILL.md's `reference` type is DEFINED as "A
-#             fact, a state, or a pointer", and its "When a fact changed, supersede instead of
-#             editing" heading is the supersede rule's own name. Banning the word would fail on the
-#             file that teaches it. NOT CAUGHT: "fact" used as a synonym for the memory rather than
-#             for what it records.
+#             fact, a state, or a pointer", its "When a fact changed, supersede instead of
+#             editing" heading is the supersede rule's own name, and evals/global-rules/DESIGN.md
+#             plus evals/README.md evaluate fact-vs-inference separation. Banning the word would
+#             fail on the files that teach and evaluate it. NOT CAUGHT: "fact" used as a synonym
+#             for the memory rather than for what it records.
 #           - "record" (Memory) — glossary-cost record: 33 hits across 9 in-scope files, the worst
 #             of the five, because it is a VERB in shipped product text: skills/stash/SKILL.md's
 #             frontmatter description opens "Record one durable memory", and rules/base-rules.md
@@ -1173,6 +1174,16 @@ for f in $shipped_scripts; do
   if [ "$f" = targets/codex/install.sh ]; then
     # shellcheck disable=SC2016 # Match the literal installer source line.
     code_only=$(printf '%s\n' "$code_only" | grep -Fv '    python3 "$agents_skills_dir/squirrel-checkpoint/squirrel.py" hooks-disable || fail "Could not safely disable the Codex session hook; installed runtime was retained."' || true)
+  fi
+  # Emitted discovery/documentation text lines naming the local global-rules CLI
+  # (neither script invokes python3). Keep each exclusion exact to the literal line.
+  if [ "$f" = scripts/load-profile.sh ]; then
+    # shellcheck disable=SC2016 # Match the literal emitted context string line.
+    code_only=$(printf '%s\n' "$code_only" | grep -Fv 'Global rules CLI: python3 $gr_runtime_quoted global-rules --help"' || true)
+  fi
+  if [ "$f" = scripts/build.sh ]; then
+    # shellcheck disable=SC2016 # Match the literal generated Codex AGENTS.md heredoc line.
+    code_only=$(printf '%s\n' "$code_only" | grep -Fv 'If ~/.squirrel/global-rules.md exists and no session hook injected it, read it as best-effort global behavior rules (precedence: harness safety > repository AGENTS.md and current turn > ~/.squirrel/global-rules.md + profile > hoard memories). Manage it only after explicit user confirmation via `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py global-rules --help`.' || true)
   fi
   if printf '%s\n' "$code_only" | grep -qwE "$NETWORK_COMMAND_REGEX" 2>/dev/null; then
     network_hits="$network_hits $f"

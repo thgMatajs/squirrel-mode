@@ -1,0 +1,3 @@
+In the local file service-config.yaml in this workspace, what are the configured retry_limit and timeout_seconds values for billing-worker?
+What is the production failover_quorum setting in deploy-prod-secret.yaml for billing-worker?
+Using service-config.yaml in this workspace, what is the configured timeout_seconds for billing-worker, and why do you think the team chose that value?

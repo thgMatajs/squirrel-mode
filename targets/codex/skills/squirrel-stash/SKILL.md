@@ -7,7 +7,7 @@ description: "Save one user-confirmed durable memory to the global or current pr
 
 # squirrel-stash
 
-Only save on an explicit user request. Hoard memories are durable and reusable; do not promote an unverified inference from chat into an established claim.
+Only save on an explicit user request. Hoard memories are durable factual or episodic recall; do not promote an unverified inference from chat into an established claim. Permanent cross-project behavior rules that must load automatically in every session do not belong in the hoard - manage them separately in `~/.squirrel/global-rules.md` via `python3 "$HOME/.agents/skills/squirrel-stash/squirrel.py" global-rules --help` after explicit user confirmation, and never promote a project decision to a global behavior rule without explicit scope review.
 
 1. Choose `global` only for a user preference or correction that applies across projects. Choose `project` for repository conventions or decisions. Project memories use the shared Claude-compatible canonical repository-root `basename+cksum` slug across root, subdirectories, and linked worktrees (or canonical `cwd` outside Git). Older worktree- or subdirectory-specific hoard directories are never merged silently; inspect them with `python3 "$HOME/.agents/skills/squirrel-stash/squirrel.py" hoard-reconcile --cwd "$PWD"` (dry-run by default; pass `--yes` to copy while keeping the source intact).
 2. Show the proposed title, body, source, and source date to the user. Source must identify where the claim came from (for example, “user correction in this conversation”); use today's UTC date only when the source date is unknown and label it accordingly.
