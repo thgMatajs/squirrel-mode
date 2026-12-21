@@ -1694,6 +1694,62 @@ def _read_safe_bytes(path: Path, max_bytes: int = MAX_HOARD_FILE_BYTES) -> bytes
         os.close(fd)
 
 
+def _resolve_git_toplevel(canonical_cwd: Path) -> Path | None:
+    """Resolve the canonical working-tree root for a Git checkout, or None outside a work tree."""
+    try:
+        top_bytes = subprocess.run(
+            ["git", "-C", str(canonical_cwd), "rev-parse", "--show-toplevel"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_clean_git_env(),
+        ).stdout.rstrip(b"\r\n")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    if not top_bytes:
+        return None
+    try:
+        return canonical(Path(os.fsdecode(top_bytes)))
+    except StateError:
+        return None
+
+
+def _list_git_worktree_stanzas(canonical_root: str) -> list[list[bytes]]:
+    """Return porcelain worktree stanzas, falling back from -z (Git >= 2.36) to line-based output."""
+    env = _clean_git_env()
+    try:
+        wt_bytes = subprocess.run(
+            ["git", "-C", canonical_root, "worktree", "list", "--porcelain", "-z"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env,
+        ).stdout
+        sep = b"\x00"
+    except OSError:
+        return []
+    except subprocess.CalledProcessError:
+        try:
+            wt_bytes = subprocess.run(
+                ["git", "-C", canonical_root, "worktree", "list", "--porcelain"],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env,
+            ).stdout
+            sep = b"\n"
+        except (OSError, subprocess.CalledProcessError):
+            return []
+
+    stanzas: list[list[bytes]] = []
+    current: list[bytes] = []
+    for raw_entry in wt_bytes.split(sep):
+        entry = raw_entry.rstrip(b"\r") if sep == b"\n" else raw_entry
+        if not entry:
+            if current:
+                stanzas.append(current)
+                current = []
+            continue
+        current.append(entry)
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
 def _discover_legacy_hoard_specs(
     raw_cwd: Path,
     canonical_cwd: Path,
@@ -1717,42 +1773,56 @@ def _discover_legacy_hoard_specs(
 
     raw_abs = os.path.abspath(os.path.expanduser(str(raw_cwd)))
     if raw_abs != str(canonical_cwd) and raw_abs != canonical_root:
-        add_path(raw_abs, "non-canonical-cwd")
+        try:
+            if canonical(Path(raw_abs)) == canonical_cwd:
+                add_path(raw_abs, "non-canonical-cwd")
+        except StateError:
+            pass
 
     if str(canonical_cwd) != canonical_root:
         add_path(str(canonical_cwd), "cwd")
 
     root_path = Path(canonical_root)
     if resolved_via == "git-common-dir":
+        wt_top = _resolve_git_toplevel(canonical_cwd)
+        ancestor_stop = (
+            wt_top
+            if (wt_top is not None and (canonical_cwd == wt_top or wt_top in canonical_cwd.parents))
+            else root_path
+        )
         parent = canonical_cwd.parent
-        while parent != root_path and parent != parent.parent and root_path in parent.parents:
-            add_path(str(parent), "ancestor-subdir")
+        while parent != ancestor_stop and parent != parent.parent and ancestor_stop in parent.parents:
+            if parent != root_path:
+                add_path(str(parent), "ancestor-subdir")
             parent = parent.parent
 
-        try:
-            wt_bytes = subprocess.run(
-                ["git", "-C", canonical_root, "worktree", "list", "--porcelain", "-z"],
-                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=_clean_git_env(),
-            ).stdout
-        except (OSError, subprocess.CalledProcessError):
-            wt_bytes = b""
-        for entry in wt_bytes.split(b"\x00"):
-            if not entry.startswith(b"worktree "):
+        for stanza in _list_git_worktree_stanzas(canonical_root):
+            if any(rec == b"prunable" or rec.startswith(b"prunable ") for rec in stanza):
                 continue
-            wt_raw = os.fsdecode(entry[len(b"worktree "):])
+            wt_raw = ""
+            for rec in stanza:
+                if rec.startswith(b"worktree "):
+                    wt_raw = os.fsdecode(rec[len(b"worktree "):])
+                    break
             if not wt_raw:
+                continue
+            wt_path = Path(wt_raw)
+            if not wt_path.exists():
+                continue
+            try:
+                wt_canon_path, wt_root, wt_via = _resolve_hoard_project_root(wt_path)
+            except StateError:
+                continue
+            if wt_via != "git-common-dir" or wt_root != canonical_root:
                 continue
             if wt_raw != canonical_root:
                 add_path(wt_raw, "linked-worktree")
-            wt_path = Path(wt_raw)
-            if wt_path.exists():
-                try:
-                    wt_canon = str(canonical(wt_path))
-                except StateError:
-                    wt_canon = wt_raw
-                if wt_canon != wt_raw and wt_canon != canonical_root:
-                    add_path(wt_canon, "linked-worktree")
+            wt_canon = str(wt_canon_path)
+            if wt_canon != wt_raw and wt_canon != canonical_root:
+                add_path(wt_canon, "linked-worktree")
+
+        if wt_top is not None and wt_top != root_path and wt_top != canonical_cwd:
+            add_path(str(wt_top), "ancestor-subdir")
 
     # Legacy locale/root-dir variants (char-wise UTF-8 sanitization and pre-fix '/' -> '--<crc>').
     if canonical_root == "/":
@@ -1946,11 +2016,8 @@ def hoard_reconcile(args) -> None:
     live_identical = []
     live_conflicts = []
     if scanned_sources and any(files for _s, _d, files in scanned_sources):
-        if planned_copies:
-            safe_owned_tree(dest_dir, create=True)
-        lock_dirs: list[Path] = []
-        if dest_dir.exists():
-            lock_dirs.append(dest_dir)
+        safe_owned_tree(dest_dir, create=True)
+        lock_dirs: list[Path] = [dest_dir]
         for _slug, cand_dir, files in scanned_sources:
             if files and cand_dir not in lock_dirs:
                 lock_dirs.append(cand_dir)
@@ -1960,13 +2027,13 @@ def hoard_reconcile(args) -> None:
             for ldir in lock_dirs:
                 safe_owned_tree(ldir, create=False)
                 stack.enter_context(locked(ldir / ".codex-write.lock"))
-            if dest_dir.exists():
-                safe_owned_tree(dest_dir, create=False)
-                _ensure_no_pending_supersession(dest_dir)
+            safe_owned_tree(dest_dir, create=False)
+            _ensure_no_pending_supersession(dest_dir)
             for _slug, cand_dir, _files in scanned_sources:
                 safe_owned_tree(cand_dir, create=False)
                 _ensure_no_pending_supersession(cand_dir)
 
+            copied_this_run: dict[str, tuple[str, str, Path]] = {}
             for slug, _cand_dir, files in scanned_sources:
                 for item, expected_sha in files:
                     if not item.exists() and not item.is_symlink():
@@ -1997,6 +2064,19 @@ def hoard_reconcile(args) -> None:
                                 "destination": str(dest_file),
                                 "source_slug": slug,
                             })
+                        elif item.name in copied_this_run and dest_sha == copied_this_run[item.name][0]:
+                            first_sha, first_slug, first_path = copied_this_run[item.name]
+                            live_conflicts.append({
+                                "id": item.stem,
+                                "source": str(item),
+                                "destination": str(dest_file),
+                                "source_slug": slug,
+                                "conflict_scope": "legacy-candidate",
+                                "conflict_with": str(first_path),
+                                "conflict_with_slug": first_slug,
+                                "source_sha256": src_sha,
+                                "existing_sha256": first_sha,
+                            })
                         else:
                             live_conflicts.append({
                                 "id": item.stem,
@@ -2011,6 +2091,7 @@ def hoard_reconcile(args) -> None:
                         continue
                     try:
                         atomic_create(dest_file, data)
+                        copied_this_run[item.name] = (src_sha, slug, item)
                         copied.append({
                             "id": item.stem,
                             "source": str(item),
