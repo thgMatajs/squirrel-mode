@@ -1,13 +1,16 @@
 ---
 name: squirrel-checkpoint
-description: "Explicitly create or update the current project's resume checkpoint with compare-and-swap protection."
+description: "Create or update the explicit shared project checkpoint with compare-and-swap protection (separate from hook-driven per-session checkpoints)."
 ---
 
 <!-- GENERATED FILE. Source: targets/codex/skills/squirrel-checkpoint/SKILL.md; installed by targets/codex/install.sh. -->
 
 # squirrel-checkpoint
 
-Run this explicit shared-checkpoint workflow only when the user asks to save or update project state. The optional session hook maintains separate per-session checkpoints and does not alter this workflow.
+Two separate checkpoint workflows share `squirrel.py`; do not confuse them:
+
+- **Per-session continuity (automatic, hook-driven):** when the session hook is active, maintain your own session checkpoint incrementally via `session-show` / `session-write` as instructed by that hook. Native turn checklists (such as `update_steps`) do not replace it.
+- **Shared project checkpoint (explicit, on-demand):** run the `checkpoint-show` / `checkpoint-write` workflow below only when the user explicitly asks to save or update the shared project checkpoint.
 
 1. Run `python3 "$HOME/.agents/skills/squirrel-checkpoint/squirrel.py" checkpoint-show --cwd "$PWD"`.
 2. If `stale` is true, report the age and ask the user to confirm the current state before replacing it. If `body` is null, start a new checkpoint and say no prior state exists; do not reconstruct from chat history.

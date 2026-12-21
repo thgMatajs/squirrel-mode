@@ -45,18 +45,21 @@ fail() {
 
 usage() {
   cat <<'USAGE'
-Usage: targets/antigravity/install.sh [--yes] [--uninstall] [--help]
+Usage: targets/antigravity/install.sh [--yes] [--allow-sandbox] [--uninstall] [--help]
 
 Installs squirrel-mode's Antigravity CLI artifacts:
   - a delimited block inside ~/.gemini/config/GEMINI.md (or $GEMINI_CONFIG_DIR/GEMINI.md)
   - eight skills, copied to ~/.agents/skills/<name>/SKILL.md
   - the bundled Python 3 runtime for state skills and SessionStart hook
   - the "squirrel-mode" SessionStart entry in ~/.gemini/config/hooks.json
+  - optional (--allow-sandbox): minimal read_file/write_file allowlist entries in
+    ~/.gemini/antigravity-cli/settings.json (or $ANTIGRAVITY_CLI_SETTINGS)
 
 Options:
-  --yes        Actually write/remove files (default is dry-run)
-  --uninstall  Remove installed squirrel-mode Antigravity artifacts
-  --help       Show this help text
+  --yes            Actually write/remove files (default is dry-run)
+  --allow-sandbox  Opt in to adding minimal sandbox permissions.allow rules to settings.json
+  --uninstall      Remove installed squirrel-mode Antigravity artifacts
+  --help           Show this help text
 
 Concurrency: real writes (--yes) acquire .squirrel-install.lock inside
 the Antigravity config directory.
@@ -65,10 +68,12 @@ USAGE
 
 action="install"
 do_write="no"
+allow_sandbox="no"
 
 for arg in "$@"; do
   case "$arg" in
     --yes) do_write="yes" ;;
+    --allow-sandbox) allow_sandbox="yes" ;;
     --uninstall) action="uninstall" ;;
     --help|-h)
       usage
@@ -90,6 +95,14 @@ gemini_file="$gemini_config_dir/GEMINI.md"
 hooks_file="$gemini_config_dir/hooks.json"
 agents_home="$HOME/.agents"
 agents_skills_dir="$agents_home/skills"
+
+if [ -n "${ANTIGRAVITY_CLI_SETTINGS:-}" ]; then
+  antigravity_settings_file=$ANTIGRAVITY_CLI_SETTINGS
+  antigravity_cli_dir=$(dirname "$antigravity_settings_file")
+else
+  antigravity_cli_dir="$HOME/.gemini/antigravity-cli"
+  antigravity_settings_file="$antigravity_cli_dir/settings.json"
+fi
 
 if [ -n "${CODEX_HOME:-}" ]; then
   codex_agents_file="$CODEX_HOME/AGENTS.md"
@@ -120,6 +133,13 @@ fi
 fail_if_symlink "$gemini_config_dir" "Antigravity config directory"
 validate_destination "$gemini_file" "GEMINI.md"
 validate_destination "$hooks_file" "hooks.json"
+if [ "$allow_sandbox" = "yes" ]; then
+  if [ -z "${ANTIGRAVITY_CLI_SETTINGS:-}" ]; then
+    fail_if_symlink "$HOME/.gemini" "\$HOME/.gemini"
+  fi
+  fail_if_symlink "$antigravity_cli_dir" "Antigravity CLI settings directory"
+  validate_destination "$antigravity_settings_file" "Antigravity CLI settings.json"
+fi
 
 for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
   validate_destination "$agents_skills_dir/$cmd_name/SKILL.md" "\$HOME/.agents/skills/$cmd_name/SKILL.md"
@@ -455,15 +475,31 @@ trusted_runtime_path() {
   fi
 }
 
-# 3. Disable Antigravity hook before removing runtime on uninstall
-if [ "$action" = "uninstall" ] && [ -f "$hooks_file" ]; then
+# 3. Disable Antigravity hook and revoke squirrel-mode sandbox allowlist before removing runtime on uninstall
+if [ "$action" = "uninstall" ]; then
   hook_runtime=$(trusted_runtime_path)
-  if [ -n "$hook_runtime" ]; then
+  if [ -f "$hooks_file" ] && [ -n "$hook_runtime" ]; then
     echo "Would disable the squirrel-mode Antigravity session hook in $hooks_file."
     if [ "$do_write" = "yes" ]; then
       GEMINI_CONFIG_DIR="$gemini_config_dir" python3 "$hook_runtime" hooks-disable --target antigravity >/dev/null \
         || fail "Could not safely disable the Antigravity session hook."
       echo "Disabled Antigravity session hook in $hooks_file."
+    fi
+  fi
+  if [ -n "$hook_runtime" ]; then
+    if [ -L "$antigravity_cli_dir" ] || [ -L "$antigravity_settings_file" ]; then
+      echo "Skipping $antigravity_settings_file: symlink detected; review sandbox rules manually."
+    elif [ -f "$antigravity_settings_file" ]; then
+      echo "Would revoke any squirrel-mode sandbox allowlist entries from $antigravity_settings_file."
+      if [ "$do_write" = "yes" ]; then
+        revoke_out=$(ANTIGRAVITY_CLI_SETTINGS="$antigravity_settings_file" python3 "$hook_runtime" sandbox-revoke --target antigravity) \
+          || fail "Could not safely revoke squirrel-mode sandbox entries from $antigravity_settings_file."
+        case "$revoke_out" in
+          *'"changed": true'*)
+            echo "Revoked squirrel-mode sandbox allowlist entries from $antigravity_settings_file."
+            ;;
+        esac
+      fi
     fi
   fi
 fi
@@ -609,6 +645,30 @@ if [ "$action" = "install" ]; then
     GEMINI_CONFIG_DIR="$gemini_config_dir" python3 "$installed_runtime" hooks-enable --target antigravity >/dev/null \
       || fail "Could not enable the Antigravity session hook."
     echo "Enabled Antigravity session hook in $hooks_file."
+  fi
+
+  # 6. Opt-in Antigravity CLI sandbox allowlist (--allow-sandbox)
+  if [ "$allow_sandbox" = "yes" ]; then
+    echo "Would add squirrel-mode sandbox allowlist entries to $antigravity_settings_file."
+    if [ "$do_write" = "yes" ]; then
+      sandbox_out=$(ANTIGRAVITY_CLI_SETTINGS="$antigravity_settings_file" python3 "$installed_runtime" sandbox-allow --target antigravity) \
+        || fail "Could not configure Antigravity sandbox allowlist in $antigravity_settings_file."
+      case "$sandbox_out" in
+        *'"changed": true'*)
+          echo "Updated Antigravity sandbox allowlist in $antigravity_settings_file."
+          ;;
+        *)
+          echo "$antigravity_settings_file sandbox allowlist already up to date - nothing to do."
+          ;;
+      esac
+    fi
+  else
+    planned_runtime="$agents_skills_dir/squirrel-checkpoint/squirrel.py"
+    echo ""
+    echo "Note: Antigravity CLI's terminal sandbox blocks \$HOME by default, so session-show/session-write fail unless allowlisted."
+    echo "Re-run with --yes --allow-sandbox to add the minimal permissions.allow rules to $antigravity_settings_file, or add them manually:"
+    echo "  \"read_file($planned_runtime)\""
+    echo "  \"write_file($HOME/.squirrel/checkpoints)\""
   fi
 fi
 

@@ -193,4 +193,125 @@ assert_file_absent "$tmp/foreign-ran" "uninstall must never execute a foreign sq
 assert_file_exists "$home/.agents/skills/squirrel-checkpoint/squirrel.py" "foreign squirrel.py is preserved"
 rm -rf "$home/.agents/skills/squirrel-checkpoint"
 
+# 12. SessionStart omits (source: unknown) when absent, preserves valid source, and separates update_steps
+nosrc_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-nosrc","cwd":"%s"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_not_contains "$nosrc_out" "source: unknown" "Antigravity SessionStart omits source: unknown when source is absent"
+assert_contains "$nosrc_out" "Squirrel-mode session continuity. Current session checkpoint:" "Antigravity SessionStart uses clean header without source"
+assert_contains "$nosrc_out" "update_steps" "Antigravity SessionStart distinguishes session-write from update_steps"
+
+withsrc_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-src","cwd":"%s","source":"startup"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_contains "$withsrc_out" "Squirrel-mode session continuity (source: startup)." "Antigravity SessionStart preserves valid source when provided"
+
+# 13. SessionStart fast-path sandbox status check (missing, disabled, allowed, partial, symlink)
+settings_file="$home/.gemini/antigravity-cli/settings.json"
+rm -f "$settings_file"
+assert_contains "$nosrc_out" "Antigravity sandbox note:" "SessionStart warns when settings.json has no allowlist"
+assert_contains "$nosrc_out" "--yes --allow-sandbox" "SessionStart sandbox note points to opt-in installer flag"
+
+mkdir -p "$home/.gemini/antigravity-cli"
+printf '{"enableTerminalSandbox": false}\n' >"$settings_file"
+disabled_sb_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-nosb","cwd":"%s"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_not_contains "$disabled_sb_out" "Antigravity sandbox note:" "SessionStart stays quiet when enableTerminalSandbox is false"
+
+rm -f "$settings_file"
+python3 "$runtime" sandbox-allow --target antigravity >/dev/null
+allowed_sb_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-oksb","cwd":"%s"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_not_contains "$allowed_sb_out" "Antigravity sandbox note:" "SessionStart stays quiet when minimal allowlist is configured"
+
+printf '{"permissions": {"allow": ["command(git)"]}}\n' >"$settings_file"
+partial_sb_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-part","cwd":"%s"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_contains "$partial_sb_out" "Antigravity sandbox note:" "SessionStart warns when allowlist is missing squirrel entries"
+
+rm -f "$settings_file"
+ln -s "$tmp/repo/file" "$settings_file"
+sym_sb_out=$(printf '{"hookEventName":"SessionStart","conversationId":"conv-symsb","cwd":"%s"}' "$tmp/repo" \
+  | python3 "$runtime" session-hook --format antigravity)
+assert_contains "$sym_sb_out" "Antigravity sandbox note:" "SessionStart fails open with sandbox note when settings.json is symlinked"
+rm -f "$settings_file"
+
+# 14. --allow-sandbox opt-in, third-party preservation, idempotency, symlink refusal, and surgical uninstall
+dry_sb_out=$(sh "$ag_install" --allow-sandbox)
+assert_contains "$dry_sb_out" "Would add squirrel-mode sandbox allowlist entries" "dry-run --allow-sandbox reports planned settings update"
+assert_file_absent "$settings_file" "dry-run --allow-sandbox must not create settings.json"
+
+noflag_out=$(sh "$ag_install" --yes)
+assert_file_absent "$settings_file" "install --yes without --allow-sandbox must not create settings.json"
+assert_contains "$noflag_out" "--yes --allow-sandbox" "install --yes without --allow-sandbox prints opt-in guidance"
+
+cat >"$settings_file" <<'JSON'
+{
+  "agentMode": "auto",
+  "permissions": {
+    "allow": [
+      "command(git)"
+    ],
+    "deny": [
+      "command(sudo)"
+    ]
+  }
+}
+JSON
+sb_install_out=$(sh "$ag_install" --yes --allow-sandbox)
+assert_contains "$sb_install_out" "Updated Antigravity sandbox allowlist" "install --yes --allow-sandbox updates settings.json"
+sb_check=$(python3 - "$settings_file" "$home" <<'PY'
+import json, pathlib, sys
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+home = pathlib.Path(sys.argv[2])
+assert cfg["agentMode"] == "auto", cfg
+assert cfg["permissions"]["deny"] == ["command(sudo)"], cfg
+allow = cfg["permissions"]["allow"]
+assert "command(git)" in allow, allow
+expected_script = str((home / ".agents/skills/squirrel-checkpoint/squirrel.py").resolve())
+expected_ckpt = str(home / ".squirrel/checkpoints")
+assert f"read_file({expected_script})" in allow, allow
+assert f"write_file({expected_ckpt})" in allow, allow
+assert len(allow) == 3, allow
+print("ok")
+PY
+)
+assert_eq "ok" "$sb_check" "sandbox-allow adds only the 2 minimal entries and preserves third-party rules"
+
+sb_second_out=$(sh "$ag_install" --yes --allow-sandbox)
+assert_contains "$sb_second_out" "sandbox allowlist already up to date" "second install --yes --allow-sandbox is idempotent"
+
+sh "$ag_install" --uninstall --yes >/dev/null
+sb_revoked=$(python3 - "$settings_file" <<'PY'
+import json, pathlib, sys
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert cfg["agentMode"] == "auto", cfg
+assert cfg["permissions"]["deny"] == ["command(sudo)"], cfg
+assert cfg["permissions"]["allow"] == ["command(git)"], cfg
+print("ok")
+PY
+)
+assert_eq "ok" "$sb_revoked" "uninstall revokes only squirrel-mode sandbox entries and preserves third-party rules"
+
+rm -f "$settings_file"
+ln -s "$tmp/repo/file" "$settings_file"
+if sh "$ag_install" --yes --allow-sandbox >"$tmp/sb-sym.out" 2>&1; then
+  sb_sym_status="unexpected-ok"
+else
+  sb_sym_status="refused"
+fi
+assert_eq "refused" "$sb_sym_status" "install --yes --allow-sandbox refuses symlinked settings.json"
+
+sh "$ag_install" --yes >/dev/null
+sb_uninst_sym=$(sh "$ag_install" --uninstall --yes)
+assert_contains "$sb_uninst_sym" "Skipping $settings_file: symlink detected" "uninstall skips symlinked settings.json without blocking"
+assert_not_contains "$(cat "$GEMINI_CONFIG_DIR/GEMINI.md")" "BEGIN SQUIRREL-MODE" "uninstall still removes squirrel block from GEMINI.md when settings.json is symlinked"
+assert_contains "$(cat "$GEMINI_CONFIG_DIR/GEMINI.md")" "Keep this line." "uninstall preserves user GEMINI.md content when settings.json is symlinked"
+rm -f "$settings_file"
+
+# 15. squirrel-checkpoint/SKILL.md separates automatic per-session and explicit shared workflows
+ckpt_skill=$(cat "$repo_root/targets/codex/skills/squirrel-checkpoint/SKILL.md")
+assert_contains "$ckpt_skill" "Per-session continuity" "SKILL.md documents automatic per-session workflow"
+assert_contains "$ckpt_skill" "session-show" "SKILL.md names session-show/session-write for hook workflow"
+assert_contains "$ckpt_skill" "update_steps" "SKILL.md clarifies native turn checklists do not replace session checkpoints"
+assert_contains "$ckpt_skill" "Shared project checkpoint" "SKILL.md keeps explicit shared-checkpoint workflow distinct"
+
 assert_report
