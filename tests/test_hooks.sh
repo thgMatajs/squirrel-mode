@@ -11817,6 +11817,89 @@ assert_eq "0" "$exitCA06_link" "CA-06: symlinked transcript_path must exit 0"
 assert_eq "" "$outCA06_link" "CA-06: symlinked transcript_path must fail open silently"
 
 # ==========================================================================
+# Issue #21: project_slug parity across UTF-8 locales (byte-wise LC_ALL=C),
+# root directory '/', and Git discovery env isolation (GIT_CEILING_DIRECTORIES
+# / GIT_OBJECT_DIRECTORY) in load-profile.sh and check-stale-checkpoint.sh.
+# ==========================================================================
+homeI21=$(new_home)
+cwdI21_utf8="$homeI21/projeto-ação"
+mkdir -p "$cwdI21_utf8"
+utf8_locI21=""
+if command -v locale >/dev/null 2>&1; then
+  for cand_locI21 in en_US.UTF-8 C.UTF-8 C.utf8 pt_BR.UTF-8; do
+    if locale -a 2>/dev/null | grep -qxF "$cand_locI21"; then
+      utf8_locI21=$cand_locI21
+      break
+    fi
+  done
+  if [ -z "$utf8_locI21" ]; then
+    utf8_locI21=$(locale -a 2>/dev/null | grep -iE '\.utf-?8$' | head -n 1) || utf8_locI21=""
+  fi
+fi
+[ -n "$utf8_locI21" ] || utf8_locI21="C.UTF-8"
+
+stdinI21_utf8=$(printf '{"session_id":"sI21","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$cwdI21_utf8")
+dirI21_c=$(capture_stdout_with_locale "$load_profile_script" "$homeI21" "C" "$stdinI21_utf8" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || dirI21_c=""
+dirI21_u=$(capture_stdout_with_locale "$load_profile_script" "$homeI21" "$utf8_locI21" "$stdinI21_utf8" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || dirI21_u=""
+assert_eq "$dirI21_c" "$dirI21_u" "Issue #21: load-profile.sh project_slug is invariant across C and $utf8_locI21"
+assert_contains "$(basename "$dirI21_c")" "projeto-a----o-" "Issue #21: load-profile.sh sanitizes UTF-8 basenames byte-wise under LC_ALL=C"
+
+stdinI21_root='{"session_id":"sI21root","cwd":"/","hook_event_name":"SessionStart","source":"startup"}'
+dirI21_root=$(capture_stdout "$load_profile_script" "$homeI21" "$stdinI21_root" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || dirI21_root=""
+assert_contains "$(basename "$dirI21_root")" "root-" "Issue #21: load-profile.sh maps root '/' to root-<hash> slug"
+
+# Non-vacuous check-stale-checkpoint.sh UTF-8 parity: create checkpoint NEWER than transcript
+# so check-stale-checkpoint.sh emits empty stdout ONLY when it resolves the exact byte-wise slug.
+ckptI21_utf8="$dirI21_c/sI21.md"
+mkdir -p "$dirI21_c"
+txI21_utf8="$homeI21/tx-i21.jsonl"
+cat >"$txI21_utf8" <<EOF
+{"type":"user","message":{"role":"user","content":"edit"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Write","input":{"file_path":"$cwdI21_utf8/a.txt","content":"x"}}]}}
+EOF
+TZ=UTC touch -t 202001010000.00 "$txI21_utf8"
+printf '## Doing\nfresh\n' >"$ckptI21_utf8"
+stdinI21_stale=$(printf '{"session_id":"sI21","cwd":"%s","transcript_path":"%s","stop_hook_active":false}' "$cwdI21_utf8" "$txI21_utf8")
+outI21_fresh=$(capture_stdout_with_locale "$check_stale_checkpoint_script" "$homeI21" "$utf8_locI21" "$stdinI21_stale")
+assert_eq "" "$outI21_fresh" "Issue #21: check-stale-checkpoint.sh finds fresh checkpoint at byte-wise UTF-8 slug under $utf8_locI21"
+rm -f "$ckptI21_utf8"
+outI21_missing=$(capture_stdout_with_locale "$check_stale_checkpoint_script" "$homeI21" "$utf8_locI21" "$stdinI21_stale")
+assert_contains "$outI21_missing" '"systemMessage"' "Issue #21 (control): removing checkpoint at byte-wise UTF-8 slug causes check-stale-checkpoint.sh to emit systemMessage"
+
+# Git discovery env isolation (all 9 GIT_* vars) and root '/' parity in load-profile.sh
+# and check-stale-checkpoint.sh.
+repoI21="$homeI21/env-repo"
+mkdir -p "$repoI21/sub"
+git init -q "$repoI21"
+stdinI21_repo=$(printf '{"session_id":"sI21env","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$repoI21")
+stdinI21_sub=$(printf '{"session_id":"sI21env","cwd":"%s/sub","hook_event_name":"SessionStart","source":"startup"}' "$repoI21")
+dirI21_repo=$(capture_stdout "$load_profile_script" "$homeI21" "$stdinI21_repo" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || dirI21_repo=""
+dirI21_sub_env=$(printf '%s' "$stdinI21_sub" | HOME="$homeI21" GIT_DIR="$homeI21/no-such.git" GIT_WORK_TREE="$homeI21/no-such-wt" GIT_COMMON_DIR="$homeI21/no-such.git" GIT_INDEX_FILE="$homeI21/no-such-idx" GIT_OBJECT_DIRECTORY="$homeI21/no-such-obj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$homeI21/no-such-alt" GIT_CEILING_DIRECTORIES="$repoI21" GIT_DISCOVERY_ACROSS_FILESYSTEM=1 GIT_NAMESPACE="alt" "$load_profile_script" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null | sed -n 's/^Project checkpoint directory: //p' | head -n 1) || dirI21_sub_env=""
+assert_eq "$dirI21_repo" "$dirI21_sub_env" "Issue #21: load-profile.sh ignores all 9 ambient GIT_* discovery overrides"
+
+# Non-vacuous check-stale-checkpoint.sh test for root '/' (root-<hash>).
+ckptI21_root="$dirI21_root/sI21root.md"
+mkdir -p "$dirI21_root"
+printf '## Doing\nfresh-root\n' >"$ckptI21_root"
+stdinI21_stale_root=$(printf '{"session_id":"sI21root","cwd":"/","transcript_path":"%s","stop_hook_active":false}' "$txI21_utf8")
+outI21_root_fresh=$(capture_stdout "$check_stale_checkpoint_script" "$homeI21" "$stdinI21_stale_root")
+assert_eq "" "$outI21_root_fresh" "Issue #21: check-stale-checkpoint.sh finds fresh checkpoint at root-<hash> for cwd '/'"
+rm -f "$ckptI21_root"
+outI21_root_missing=$(capture_stdout "$check_stale_checkpoint_script" "$homeI21" "$stdinI21_stale_root")
+assert_contains "$outI21_root_missing" '"systemMessage"' "Issue #21 (control): removing root-<hash> checkpoint causes check-stale-checkpoint.sh to emit systemMessage"
+
+# Non-vacuous check-stale-checkpoint.sh test for all 9 GIT_* discovery overrides.
+ckptI21_env="$dirI21_repo/sI21env.md"
+mkdir -p "$dirI21_repo"
+printf '## Doing\nfresh-env\n' >"$ckptI21_env"
+stdinI21_stale_env=$(printf '{"session_id":"sI21env","cwd":"%s/sub","transcript_path":"%s","stop_hook_active":false}' "$repoI21" "$txI21_utf8")
+outI21_env_fresh=$(printf '%s' "$stdinI21_stale_env" | HOME="$homeI21" GIT_DIR="$homeI21/no-such.git" GIT_WORK_TREE="$homeI21/no-such-wt" GIT_COMMON_DIR="$homeI21/no-such.git" GIT_INDEX_FILE="$homeI21/no-such-idx" GIT_OBJECT_DIRECTORY="$homeI21/no-such-obj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$homeI21/no-such-alt" GIT_CEILING_DIRECTORIES="$repoI21" GIT_DISCOVERY_ACROSS_FILESYSTEM=1 GIT_NAMESPACE="alt" "$check_stale_checkpoint_script" 2>/dev/null) || outI21_env_fresh=""
+assert_eq "" "$outI21_env_fresh" "Issue #21: check-stale-checkpoint.sh ignores all 9 ambient GIT_* discovery overrides"
+rm -f "$ckptI21_env"
+outI21_env_missing=$(printf '%s' "$stdinI21_stale_env" | HOME="$homeI21" GIT_DIR="$homeI21/no-such.git" GIT_WORK_TREE="$homeI21/no-such-wt" GIT_COMMON_DIR="$homeI21/no-such.git" GIT_INDEX_FILE="$homeI21/no-such-idx" GIT_OBJECT_DIRECTORY="$homeI21/no-such-obj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$homeI21/no-such-alt" GIT_CEILING_DIRECTORIES="$repoI21" GIT_DISCOVERY_ACROSS_FILESYSTEM=1 GIT_NAMESPACE="alt" "$check_stale_checkpoint_script" 2>/dev/null) || outI21_env_missing=""
+assert_contains "$outI21_env_missing" '"systemMessage"' "Issue #21 (control): removing repo checkpoint under polluted GIT_* causes check-stale-checkpoint.sh to emit systemMessage"
+
+# ==========================================================================
 # SCRATCH-LEAK. Every path this run put in $TMPDIR is on the trap's list.
 #
 #     The cleanup header at the top of this file described a mechanism

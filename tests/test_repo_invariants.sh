@@ -148,7 +148,7 @@ scratch_before=$(scratch_snapshot)
 #         guarantee this file exists to stop: those two files, both still edited, are no longer
 #         scanned for ANY of the terms in GLOSSARY_AVOID_REGEX, not just the
 #         two that made the exemption necessary. How much text that is:
-#           `glossary-denylist-lines docs/specs/2026-08-13-hoard-design.md: 631`
+#           `glossary-denylist-lines docs/specs/2026-08-13-hoard-design.md: 641`
 #           `glossary-denylist-lines docs/plans/2026-08-13-hoard-phase-1.md: 1986`
 #         (The spec figure shipped as 579 — the size that file had BEFORE the 38 lines the same
 #         commit added to it. Both are re-derived by the GLOSSARY-COST scenario at the bottom of
