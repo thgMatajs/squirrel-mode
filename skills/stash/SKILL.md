@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 ## Decide the layer first
 
-- **`global/`** - a durable factual memory about how this user works, or a mistake that would repeat in any project. "Run the test suite before committing." "Prefers one option, not three."
+- **`global/`** - a durable factual memory about how this user works, or a mistake that would repeat in any project. "Reviews pull requests on a phone, so long diffs get skimmed." "BSD sed needs an argument after -i; GNU sed does not."
 - **`projects/<slug>/`** - something true about this repository and no other. A decision taken here, a bug that bit here, a convention this codebase follows.
 
 **Separate from global behavior rules:** permanent cross-project working rules that must load automatically in every session do not live in the hoard - they belong in `~/.squirrel/global-rules.md`, managed only after explicit user confirmation via the `Global rules CLI:` command (`global-rules --help`). Never store a project decision as a global behavior rule without explicit user review of scope, and never expect any hoard frontmatter field to act as a global prompt.

@@ -10,7 +10,7 @@ alwaysApply: true
 
 Cursor has no profile mechanism, so the defaults below apply as-is and cannot be personalized automatically. To hand-tune them, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
 
-Cursor does not load ~/.squirrel/global-rules.md automatically (precedence: repository rules > global behavior rules > hoard memories); read or manage it manually via `targets/codex/runtime/squirrel.py global-rules --help`.
+Cursor does not load ~/.squirrel/global-rules.md automatically (precedence: repository rules > global behavior rules > hoard memories); read or edit that file manually.
 
 ## Defaults
 

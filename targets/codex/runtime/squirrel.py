@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 DEFAULT_MAX_AGE_DAYS = 14
 MAX_SESSION_SCAN_FILES = 500
@@ -37,6 +38,7 @@ GLOBAL_RULES_MAX_BODY_LINES = 2
 GLOBAL_RULES_NEAR_BUDGET_PCT = 80.0
 GLOBAL_RULES_JACCARD_THRESHOLD = 0.65
 GLOBAL_RULES_POLICY = "COMPRESS_OR_DELETE_BEFORE_ADD"
+JSON_CLI_COMMANDS = ("global-rules", "opencode-enable", "opencode-disable")
 OPENCODE_BEGIN_MARKER = "<!-- BEGIN SQUIRREL-GLOBAL-RULES -->"
 OPENCODE_END_MARKER = "<!-- END SQUIRREL-GLOBAL-RULES -->"
 GLOBAL_RULES_PRECEDENCE_LINE = (
@@ -71,8 +73,20 @@ _RESERVED_LINE_PREFIXES = (
     "squirrel profile ",
     "antigravity sandbox note:",
 )
+_SECRET_NAME = (
+    r"(?:api[_ -]?key|password|passwd|secret(?:[_-](?:access[_-])?key)?"
+    r"|access[_ -]?token|auth[_ -]?token|private[_ -]?key|token)"
+)
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(?:api[_ -]?key|password|passwd|secret|access[_ -]?token|auth[_ -]?token|private[_ -]?key|token)\s*[:=]\s*\S+"),
+    # NAME=value, with an optional prefix such as DB_ or GITHUB_.
+    re.compile(r"(?i)(?<![A-Za-z0-9])" + _SECRET_NAME + r"\s*=(?!=)\s*\S{4,}"),
+    # "name: value" is also ordinary prose, so the value must look like a
+    # credential: quoted, containing a digit, or the last word on its line.
+    re.compile(
+        r"(?im)(?<![A-Za-z0-9])" + _SECRET_NAME
+        + r"\s*:\s*(?:[\"'][^\"'\s]{4,}[\"']|(?=\S*\d)\S{6,}|\S{5,}[^\s.,;:!?]$)"
+    ),
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]*:[^\s/@]+@"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
@@ -130,6 +144,28 @@ class JsonCliError(Exception):
         }
         payload.update(self.extra)
         return payload
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    """Report usage errors through the JSON contract instead of stderr text."""
+
+    def error(self, message: str):
+        raise JsonCliError(
+            "INVALID_ARGUMENTS",
+            message,
+            f"Run '{self.prog} --help' and retry with valid arguments.",
+        )
+
+
+def _print_json_error(exc: JsonCliError) -> None:
+    """Print an error payload, escaping text that is not encodable as UTF-8."""
+    payload = exc.to_dict()
+    text = json.dumps(payload, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(payload)
+    print(text)
 
 
 def fail(message: str) -> None:
@@ -342,12 +378,12 @@ def _open_safe_readonly(path: Path) -> tuple[int, os.stat_result]:
         raise
 
 
-def atomic_replace(path: Path, data: bytes) -> None:
+def atomic_replace(path: Path, data: bytes, mode: int = 0o600) -> None:
     safe_file(path, missing_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".squirrel-", dir=str(path.parent))
     temp = Path(temp_name)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
@@ -2281,6 +2317,14 @@ def _global_rules_file(create_dir: bool = False) -> Path:
         ) from exc
 
 
+def _has_line_forging_char(text: str) -> bool:
+    """True for characters a renderer may treat as a line break or control (tab and LF excepted)."""
+    return any(
+        ch not in "\t\n" and unicodedata.category(ch) in ("Cc", "Zl", "Zp")
+        for ch in text
+    )
+
+
 def _parse_global_rules_text(raw: str) -> tuple[list[dict], list[dict]]:
     """Parse ~/.squirrel/global-rules.md into rule dicts plus any structural errors."""
     errors: list[dict] = []
@@ -2433,10 +2477,10 @@ def _normalize_candidate_body(raw_body: str) -> tuple[str, list[dict]]:
             "code": "RULE_TOO_MANY_LINES",
             "message": "Rule body cannot contain blank lines; use 1-2 consecutive non-empty lines.",
         })
-    if any(any(ord(ch) < 32 or ord(ch) == 127 for ch in line) for line in lines):
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for line in lines for ch in line):
         errors.append({
             "code": "MALFORMED_RULE_BODY",
-            "message": "Rule body must not contain control characters.",
+            "message": "Rule body must not contain control, format, or Unicode line-separator characters.",
         })
     if any(line.lstrip().startswith("##") for line in lines):
         errors.append({
@@ -2651,7 +2695,7 @@ def _suggested_fix_for_error(code: str) -> str:
         "EMPTY_RULE_BODY": "Provide 1-2 concise non-empty lines describing the behavioral rule.",
         "RULE_TOO_MANY_LINES": "Compress the rule to 1-2 non-empty LF-delimited lines.",
         "RULE_TOO_LARGE": "Shorten the rule body to <= 260 UTF-8 bytes.",
-        "MALFORMED_RULE_BODY": "Remove control characters or '##' headings from the rule body.",
+        "MALFORMED_RULE_BODY": "Remove control, format, or line-separator characters and '##' headings from the rule body.",
         "SECRET_DETECTED": "Remove credentials, keys, or tokens before adding a global rule.",
         "RESERVED_PREFIX_SPOOFING": "Rephrase the rule so no line starts with a reserved squirrel-mode prefix.",
         "BUDGET_EXCEEDED": "Policy COMPRESS_OR_DELETE_BEFORE_ADD: shorten or remove rules from candidates_to_prune before adding.",
@@ -2976,7 +3020,8 @@ def _mutate_global_rules(args, action: str) -> None:
             "changed": changed,
             "path": str(path),
             "previous_revision": prev_rev,
-            "revision": next_rev,
+            "revision": prev_rev,
+            "next_revision": next_rev,
             "budget": budget,
             "warnings": warnings,
             "diff": _compact_diff(raw, rendered),
@@ -3054,7 +3099,7 @@ def load_global_rules_context(executable: str) -> str:
     for rule in rules:
         rid = rule["id"]
         body = rule["body"].strip("\n")
-        if not _GLOBAL_RULE_ID_RE.fullmatch(rid) or rid in seen_ids or not body.strip():
+        if not _GLOBAL_RULE_ID_RE.fullmatch(rid) or rid in seen_ids or not body.strip() or _has_line_forging_char(body):
             skipped_invalid += 1
             continue
         seen_ids.add(rid)
@@ -3172,7 +3217,7 @@ def _opencode_micro_block(global_rules_abs: str, runtime_path: Path) -> str:
     ])
 
 
-def _scan_opencode_markers(text: str) -> tuple[list[int], list[int]]:
+def _scan_opencode_markers(text: str) -> tuple[list[int], list[int], bool]:
     """Fence-aware scanner for OPENCODE_BEGIN_MARKER / OPENCODE_END_MARKER line indices."""
     lines = text.splitlines()
     begins: list[int] = []
@@ -3208,17 +3253,28 @@ def _scan_opencode_markers(text: str) -> tuple[list[int], list[int]]:
             begins.append(idx)
         elif line == OPENCODE_END_MARKER:
             ends.append(idx)
-    return begins, ends
+    return begins, ends, in_fence
 
 
 def _render_opencode_agents(existing: str | None, micro_block: str, enable: bool) -> tuple[str | None, bool]:
-    """Return (new_content_or_None_for_delete, changed) preserving surrounding user bytes."""
+    """Return (new_content_or_None_for_delete, changed) preserving surrounding user bytes.
+
+    Enable puts exactly one newline before the block in a file that already
+    existed, even an empty one, and none in a file it creates. Disable removes
+    that one newline, so a block at offset 0 means the file was ours to delete.
+    """
     if existing is None:
         if not enable:
             return None, False
         return micro_block + "\n", True
 
-    begins, ends = _scan_opencode_markers(existing)
+    begins, ends, unclosed_fence = _scan_opencode_markers(existing)
+    if unclosed_fence and not begins and (enable or OPENCODE_BEGIN_MARKER in existing):
+        raise JsonCliError(
+            "UNCLOSED_FENCE",
+            "OpenCode AGENTS.md has a code fence that is never closed, so the managed block cannot be placed or found safely.",
+            "Close the open code fence in AGENTS.md and retry.",
+        )
     if len(begins) != len(ends) or len(begins) > 1 or (begins and begins[0] >= ends[0]):
         raise JsonCliError(
             "MALFORMED_MARKERS",
@@ -3230,11 +3286,7 @@ def _render_opencode_agents(existing: str | None, micro_block: str, enable: bool
     if not begins:
         if not enable:
             return existing, False
-        if not existing:
-            return micro_block + "\n", True
-        sep = "\n\n" if not existing.endswith("\n") else ("\n" if not existing.endswith("\n\n") else "")
-        new_text = existing + sep + micro_block + "\n"
-        return new_text, new_text != existing
+        return existing + "\n" + micro_block + "\n", True
 
     b_idx, e_idx = begins[0], ends[0]
     prefix = "".join(lines_keepends[:b_idx])
@@ -3245,17 +3297,24 @@ def _render_opencode_agents(existing: str | None, micro_block: str, enable: bool
         new_text = prefix + block_line + suffix
         return new_text, new_text != existing
 
-    # Disable: remove only our delimited block and at most one joining blank line we inserted.
-    if prefix.endswith("\n\n") and not suffix:
-        prefix = prefix[:-1]
-    elif prefix.endswith("\n\n") and suffix.startswith("\n"):
-        suffix = suffix[1:]
-    elif not prefix and suffix.startswith("\n"):
-        suffix = suffix[1:]
-    remaining = prefix + suffix
-    if not remaining:
+    if not prefix and not suffix:
         return None, True
-    return remaining, remaining != existing
+    # Keep the newline when text added after the block would otherwise join the line above it.
+    if prefix.endswith("\n") and (not suffix or prefix == "\n" or prefix[:-1].endswith("\n")):
+        prefix = prefix[:-1]
+    return prefix + suffix, True
+
+
+def _apply_opencode_file(path: Path, content: str | None) -> None:
+    """Write a user-owned OpenCode file keeping its permissions; None deletes it."""
+    st = safe_file(path, missing_ok=True)
+    if content is None:
+        path.unlink()
+        _fsync_dir(path.parent)
+    elif st is None:
+        atomic_create(path, content.encode("utf-8"))
+    else:
+        atomic_replace(path, content.encode("utf-8"), mode=stat.S_IMODE(st.st_mode))
 
 
 def configure_opencode(args) -> None:
@@ -3282,6 +3341,9 @@ def configure_opencode(args) -> None:
     agents_md_path = config_dir / "AGENTS.md"
     runtime_path = _resolved_runtime_path(args)
     micro_block = _opencode_micro_block(global_rules_abs, runtime_path)
+    # Single-line on purpose: an existing file is always rewritten indented, so
+    # these exact bytes identify a file we created and may delete on disable.
+    created_config = json.dumps({"instructions": [global_rules_abs]}, ensure_ascii=False) + "\n"
 
     def plan_state() -> tuple[str | None, str | None, bool, str | None, str | None, bool]:
         try:
@@ -3335,9 +3397,17 @@ def configure_opencode(args) -> None:
             elif cfg_before is None:
                 obj["instructions"] = instructions
                 cfg_changed = True
-            cfg_after = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n") if cfg_changed else cfg_before
+            if not cfg_changed:
+                cfg_after = cfg_before
+            elif cfg_before is None:
+                cfg_after = created_config
+            else:
+                cfg_after = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
         else:
-            if global_rules_abs in instructions:
+            if cfg_before == created_config:
+                cfg_changed = True
+                cfg_after = None
+            elif global_rules_abs in instructions:
                 instructions = [item for item in instructions if item != global_rules_abs]
                 if instructions:
                     obj["instructions"] = instructions
@@ -3410,23 +3480,10 @@ def configure_opencode(args) -> None:
                     f"Add \"{global_rules_abs}\" to \"instructions\" in {jsonc_path} manually, or migrate it to opencode.json.",
                 )
             cfg_before, cfg_after, cfg_changed, agents_before, agents_after, agents_changed = plan_state()
-            if cfg_changed and cfg_after is not None:
-                data = cfg_after.encode("utf-8")
-                if config_json_path.exists():
-                    atomic_replace(config_json_path, data)
-                else:
-                    atomic_create(config_json_path, data)
+            if cfg_changed:
+                _apply_opencode_file(config_json_path, cfg_after)
             if agents_changed:
-                if agents_after is None:
-                    safe_file(agents_md_path)
-                    agents_md_path.unlink()
-                    _fsync_dir(config_dir)
-                else:
-                    data = agents_after.encode("utf-8")
-                    if agents_md_path.exists():
-                        atomic_replace(agents_md_path, data)
-                    else:
-                        atomic_create(agents_md_path, data)
+                _apply_opencode_file(agents_md_path, agents_after)
     except JsonCliError:
         raise
     except (StateError, OSError) as exc:
@@ -3452,8 +3509,8 @@ def configure_opencode(args) -> None:
         "agents_diff": _compact_diff(agents_before or "", agents_after or "") if agents_changed else "",
     }, ensure_ascii=False))
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
+def parser(parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p = parser_class(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     identity = sub.add_parser("identity")
     identity.add_argument("--cwd", default=os.getcwd())
@@ -3573,14 +3630,22 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    json_cli = len(sys.argv) > 1 and sys.argv[1] in JSON_CLI_COMMANDS
     try:
-        args = parser().parse_args()
+        args = parser(JsonArgumentParser if json_cli else argparse.ArgumentParser).parse_args()
         args.run(args)
         return 0
     except JsonCliError as exc:
-        print(json.dumps(exc.to_dict(), ensure_ascii=False))
+        _print_json_error(exc)
         return 2
     except (StateError, OSError, UnicodeError, ValueError) as exc:
+        if json_cli:
+            if isinstance(exc, UnicodeError):
+                code, fix = "INVALID_ENCODING", "Pass arguments and stdin as valid UTF-8 text."
+            else:
+                code, fix = "IO_ERROR", "Verify HOME and the permissions on the files involved, then retry."
+            _print_json_error(JsonCliError(code, str(exc), fix))
+            return 2
         print(f"squirrel: {exc}", file=sys.stderr)
         return 2
 

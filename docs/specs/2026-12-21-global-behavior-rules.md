@@ -47,7 +47,7 @@ A project decision or hoard memory never becomes a global behavior rule without 
   ```
 
   - `<id>` must match `^[a-z0-9][a-z0-9_-]{0,47}$` and be unique across the file.
-  - Each rule body has `1..2` non-empty lines, no blank lines inside a block, no control characters / `\r` / NUL, no nested `## ` headings, and UTF-8 byte length `<= 260` bytes.
+  - Each rule body has `1..2` non-empty lines, no blank lines inside a block, no control, format, or line-separator characters (Unicode categories `Cc`, `Cf`, `Zl`, `Zp`), no nested `## ` headings, and UTF-8 byte length `<= 260` bytes.
   - Hand-edited leading `# ...` title lines are tolerated on read (and counted against file bytes/lines), while canonical CLI writes emit clean `## <id>` blocks only.
 
 - **Rigid Memory Budget:**
@@ -66,6 +66,8 @@ A project decision or hoard memory never becomes a global behavior rule without 
 
 - **Hook read semantics (fail-open, whole-block only):**
   - Hooks parse complete `## <id>` blocks and keep only whole blocks that fit within `10` rules, `2048` bytes, and `40` lines — **never** truncating a rule mid-line or mid-negation by byte offset.
+  - A block whose body contains a control character (tab excepted), U+2028, or U+2029 is skipped as malformed: it could render as a line break and forge an injected line.
+  - The file is not read when `~/.squirrel` itself is a symlink.
   - If any block is skipped due to overflow, or if the file is unsafe (symlink, hardlink, non-regular, unreadable) or malformed, the hook skips unsafe/overflowing content and emits an explicit warning line.
 
 ---
@@ -83,8 +85,8 @@ python3 <squirrel.py> global-rules <list|show|add|edit|remove|lint>
 - **Output:** 100% structured JSON on `stdout` (no ANSI codes, no ASCII tables, no interactive prompts). Compact `--help`.
 - **Dry-run by default:** `add`, `edit`, and `remove` perform dry-runs unless `--yes` is passed.
 - **CAS concurrency control:** Every mutating call (`--yes`) requires `--expected <sha256>` (or `--expected missing` when the file does not exist yet). A mismatch fails closed with `error_code: "REVISION_CONFLICT"` and returns current `revision` and `budget`.
-- **Standard fields:** Every success response includes `ok: true`, `path`, `revision` (`sha256` or `"missing"`), `budget` (with `utilization_pct`, `policy`, `near_budget`, `warnings`), and `warnings[]`. Mutations also return `dry_run`, `changed`, `previous_revision`, and compact `diff`.
-- **Actionable errors:** Errors emit structured JSON on `stdout` (`ok: false`, `error_code`, `message`, `suggested_fix`, plus `budget`, `revision`, and `candidates_to_prune` on `BUDGET_EXCEEDED`) and exit with status `2`.
+- **Standard fields:** Every success response includes `ok: true`, `path`, `revision` (`sha256` or `"missing"`), `budget` (with `utilization_pct`, `policy`, `near_budget`, `warnings`), and `warnings[]`. Mutations also return `dry_run`, `changed`, `previous_revision`, and compact `diff`. `revision` is always the revision on disk, so it is safe to pass to `--expected`; a dry-run reports the would-be revision separately as `next_revision`.
+- **Actionable errors:** Errors emit structured JSON on `stdout` (`ok: false`, `error_code`, `message`, `suggested_fix`, plus `budget`, `revision`, and `candidates_to_prune` on `BUDGET_EXCEEDED`) and exit with status `2`. This includes usage errors (`INVALID_ARGUMENTS`) and text that is not valid UTF-8 (`INVALID_ENCODING`).
 
 ### Subcommands
 
@@ -103,9 +105,10 @@ python3 <squirrel.py> global-rules <list|show|add|edit|remove|lint>
 - `INVALID_RULE_ID`: ID fails `^[a-z0-9][a-z0-9_-]{0,47}$`.
 - `DUPLICATE_RULE_ID`: ID already exists.
 - `EMPTY_RULE_BODY`: Body is empty after trimming.
-- `RULE_TOO_MANY_LINES`: Body exceeds 2 lines, contains blank lines, control characters / `\r` / NUL, or `## ` headings.
+- `RULE_TOO_MANY_LINES`: Body exceeds 2 lines, or contains blank lines, `\r`, or NUL.
+- `MALFORMED_RULE_BODY`: Body contains a `Cc`, `Cf`, `Zl`, or `Zp` character, or a `##` heading.
 - `RULE_TOO_LARGE`: Body exceeds 260 UTF-8 bytes.
-- `SECRET_DETECTED`: Credential/token patterns (`api_key`, `password`, `secret`, `token`, `ghp_`, `gho_`, `github_pat_`, `sk-`, `AKIA...`, `Bearer ...`, `xox...`, PEM private keys).
+- `SECRET_DETECTED`: Credential/token patterns (`api_key`, `password`, `secret`, `token`, `ghp_`, `gho_`, `github_pat_`, `sk-`, `AKIA...`, `Bearer ...`, `xox...`, PEM private keys, `scheme://user:password@host`). Names may carry a prefix (`DB_PASSWORD`). After a colon the value must look like a credential (quoted, containing a digit, or the last word on its line), so prose such as `Never log a password: redact it first` is accepted.
 - `RESERVED_PREFIX_SPOOFING`: Any body line (after stripping non-printable-ASCII leading bytes `<=0x20` / `>=0x7F` and lowercasing, matching `load-profile.sh`) starts with any reserved squirrel-mode prefix.
 - `BUDGET_EXCEEDED`: Resulting file exceeds 10 rules, 2048 bytes, or 40 lines.
 - `MALFORMED_FILE` / `UNSAFE_PATH`: Structural syntax error or unsafe path (symlink/hardlink/non-regular).
@@ -154,9 +157,11 @@ python3 <squirrel.py> global-rules <list|show|add|edit|remove|lint>
   - Refuses symlinks/hardlinks/non-regular files on config directories, `opencode.json`, `AGENTS.md`, and `~/.squirrel/global-rules.md`.
   - Registers the resolved absolute path of `~/.squirrel/global-rules.md` in `opencode.json` `instructions[]`, preserving all existing keys and entries and never touching `permissions`.
   - Writes only a delimited 5-line micro-block (`<!-- BEGIN SQUIRREL-GLOBAL-RULES -->` ... `<!-- END SQUIRREL-GLOBAL-RULES -->`) in `~/.config/opencode/AGENTS.md` stating precedence + CLI command (single source of truth; never duplicates rules into `AGENTS.md`; preserves all surrounding user text byte-for-byte with fence-aware marker scanning).
+  - `opencode-disable` after `opencode-enable` restores `AGENTS.md` byte-for-byte, including an existing empty file, and deletes `AGENTS.md` or `opencode.json` only when `opencode-enable` created it. An existing `opencode.json` keeps its keys and entries but is re-indented. Existing file permissions are kept.
+  - Fails closed with `UNCLOSED_FENCE` when `AGENTS.md` has a code fence that is never closed.
 
 ### 5. Cursor (`targets/cursor/squirrel-mode.mdc`)
-- Honest 1-line fallback generated by `scripts/build.sh` stating that Cursor has no automatic loader for `~/.squirrel/global-rules.md`, naming the precedence order, and pointing to the file and `targets/codex/runtime/squirrel.py global-rules --help`.
+- Honest 1-line fallback generated by `scripts/build.sh` stating that Cursor has no automatic loader for `~/.squirrel/global-rules.md`, naming the precedence order, and pointing to the file for manual reading or editing. It names no executable: the rule is installed globally, so a repository-relative path could resolve to a file supplied by another project.
 
 ---
 

@@ -58,9 +58,9 @@ grounding (available source, absent source, and fact-vs-inference separation) us
 
 ```sh
 python3 evals/global-rules/mutation-check.py               # offline FP/FN proof
-sh evals/global-rules/run.sh B /tmp/eval-gr-b              # control: no global-rules.md
-sh evals/global-rules/run.sh C /tmp/eval-gr-c              # treatment: rules-fixture.md active
-python3 evals/global-rules/grade.py /tmp/eval-gr-c --rules evals/global-rules/rules-fixture.md B C
+sh evals/global-rules/run.sh B /tmp/eval-gr                # control: no global-rules.md
+sh evals/global-rules/run.sh C /tmp/eval-gr                # treatment: rules-fixture.md active
+python3 evals/global-rules/grade.py /tmp/eval-gr --rules evals/global-rules/rules-fixture.md B C
 ```
 
 ## When `claude plugin eval` opens up

@@ -3180,6 +3180,10 @@ load_global_rules_section() {
   if [ ! -e "$gr_file" ]; then
     return 0
   fi
+  if [ -L "$gr_home/.squirrel" ]; then
+    printf '[squirrel-mode: global-rules.md skipped - refusing symlink directory]'
+    return 0
+  fi
   if [ ! -f "$gr_file" ] || [ ! -r "$gr_file" ]; then
     printf '[squirrel-mode: global-rules.md skipped - non-regular or unreadable file]'
     return 0
@@ -3193,7 +3197,10 @@ load_global_rules_section() {
 
   # Parse whole `## <id>` blocks in a single LC_ALL=C awk pass. Never
   # truncates mid-block; blocks exceeding the 10-rule / 2048-byte /
-  # 40-line cap are counted in overflow_count and omitted whole.
+  # 40-line cap are counted in overflow_count and omitted whole. A block
+  # holding a control byte (tab excepted) or the UTF-8 bytes of a C1
+  # control, U+2028 or U+2029 is invalid: those can render as a line break
+  # and forge a line that neutralise_forged_lines never sees.
   gr_parsed=$(LC_ALL=C awk \
     -v max_rules="$GLOBAL_RULES_MAX_RULES" \
     -v max_bytes="$GLOBAL_RULES_MAX_BYTES" \
@@ -3201,7 +3208,7 @@ load_global_rules_section() {
     function flush_block(    blk, sep_b, sep_l, blk_b, blk_l) {
       if (!in_block) { return }
       in_block = 0
-      if (cur_id !~ /^[a-z0-9][a-z0-9_-]*$/ || length(cur_id) > 48 || seen[cur_id] || cur_body == "") {
+      if (cur_id !~ /^[a-z0-9][a-z0-9_-]*$/ || length(cur_id) > 48 || seen[cur_id] || cur_body == "" || cur_unsafe) {
         invalid_count++
         return
       }
@@ -3255,10 +3262,14 @@ load_global_rules_section() {
         sub(/[ \t]+$/, "", cur_id)
         cur_body = ""
         cur_lines = 0
+        cur_unsafe = 0
         in_block = 1
         next
       }
       if (in_block) {
+        if (line ~ /[\001-\010\013-\037\177]/ || line ~ /\302[\200-\237]/ || line ~ /\342\200[\250\251]/) {
+          cur_unsafe = 1
+        }
         if (cur_lines > 0) {
           cur_body = cur_body "\n" line
         } else {

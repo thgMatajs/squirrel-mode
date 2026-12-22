@@ -1426,7 +1426,7 @@ write_antigravity_gemini() {
   cat <<'BODY'
 # squirrel-mode base rules (Antigravity)
 
-This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` and `~/.squirrel/global-rules.md` are loaded at session startup; if either exists and was not loaded, read it (precedence: harness safety > repository instructions and current turn > `~/.squirrel/global-rules.md` + profile > hoard memories).
+This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` and `~/.squirrel/global-rules.md` are loaded at session startup; if either exists and was not loaded, read it and let the profile's values override the defaults below, field by field (precedence: harness safety > repository instructions and current turn > `~/.squirrel/global-rules.md` + profile > hoard memories).
 BODY
   printf '\n'
   print_defaults_section
@@ -1452,7 +1452,7 @@ FRONTMATTER
 
 Cursor has no profile mechanism, so the defaults below apply as-is and cannot be personalized automatically. To hand-tune them, see docs/OTHER-TOOLS.md in the squirrel-mode repository.
 
-Cursor does not load ~/.squirrel/global-rules.md automatically (precedence: repository rules > global behavior rules > hoard memories); read or manage it manually via `targets/codex/runtime/squirrel.py global-rules --help`.
+Cursor does not load ~/.squirrel/global-rules.md automatically (precedence: repository rules > global behavior rules > hoard memories); read or edit that file manually.
 BODY
   printf '\n'
   print_defaults_section
