@@ -539,6 +539,18 @@ removed_own_skill="no"
 if [ "$action" = "uninstall" ] && [ "$codex_coinstalled" = "yes" ]; then
   echo "Preserving shared ~/.agents/skills/ entries because Codex squirrel-mode is still installed."
 else
+  # opencode-enable may have written a block naming the installed runtime;
+  # leaving it would point OpenCode at a deleted script.
+  opencode_agents="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
+  if [ "$action" = "uninstall" ] && [ -f "$opencode_agents" ] \
+    && grep -Eq '\.agents/skills/squirrel-[a-z]+/squirrel\.py.? global-rules --help' "$opencode_agents" 2>/dev/null; then
+    echo "Would remove the squirrel-mode global-rules integration from OpenCode, because $opencode_agents points at the runtime being removed."
+    if [ "$do_write" = "yes" ]; then
+      opencode_out=$(python3 "$repo_root/targets/codex/runtime/squirrel.py" opencode-disable --yes) \
+        || fail "Could not safely remove the OpenCode integration; installed runtime was retained. Delete the SQUIRREL-GLOBAL-RULES block from $opencode_agents by hand and re-run. Details: $opencode_out"
+      echo "Removed the squirrel-mode global-rules integration from OpenCode."
+    fi
+  fi
   for cmd_name in digest plan init tune squirrel-checkpoint squirrel-pickup squirrel-stash squirrel-dig; do
     case "$cmd_name" in
       squirrel-checkpoint) [ "$pair_checkpoint" = "foreign" ] && { echo "Skipping $cmd_name: foreign skill/runtime file present."; continue; } ;;

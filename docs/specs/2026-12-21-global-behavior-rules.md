@@ -6,6 +6,8 @@
   - `targets/codex/runtime/squirrel.py` (`global-rules <list|show|add|edit|remove|lint>`, `session-hook` injection for Codex/Antigravity, `opencode-enable` / `opencode-disable`)
   - `scripts/load-profile.sh` (`SessionStart`-only whole-block fail-open injection, `SQUIRREL_RESERVED_LINE_PREFIXES`, `neutralise_forged_lines`, `Global rules CLI:` line)
   - `scripts/build.sh` and generated target artifacts (`targets/codex/AGENTS.md`, `targets/cursor/squirrel-mode.mdc`, `targets/antigravity/GEMINI.md`)
+  - `targets/codex/install.sh`, `targets/antigravity/install.sh` (OpenCode cleanup on uninstall)
+  - `README.md`, `docs/OTHER-TOOLS.md`, `CONTEXT.md`, `docs/adr/0004-tiered-parity-across-targets.md`
   - `skills/stash/SKILL.md`, `skills/dig/SKILL.md`, `targets/codex/skills/squirrel-stash/SKILL.md`, `targets/codex/skills/squirrel-dig/SKILL.md`
   - `evals/global-rules/` (`DESIGN.md`, `rules-fixture.md`, `prompts.txt`, `grade.py`, `mutation-check.py`, `run.sh`)
   - `tests/test_global_rules.sh` (deterministic contract, security, multi-project/worktree, and 5-target tests)
@@ -158,6 +160,7 @@ python3 <squirrel.py> global-rules <list|show|add|edit|remove|lint>
   - Registers the resolved absolute path of `~/.squirrel/global-rules.md` in `opencode.json` `instructions[]`, preserving all existing keys and entries and never touching `permissions`.
   - Writes only a delimited 5-line micro-block (`<!-- BEGIN SQUIRREL-GLOBAL-RULES -->` ... `<!-- END SQUIRREL-GLOBAL-RULES -->`) in `~/.config/opencode/AGENTS.md` stating precedence + CLI command (single source of truth; never duplicates rules into `AGENTS.md`; preserves all surrounding user text byte-for-byte with fence-aware marker scanning).
   - `opencode-disable` after `opencode-enable` restores `AGENTS.md` byte-for-byte, including an existing empty file, and deletes `AGENTS.md` or `opencode.json` only when `opencode-enable` created it. An existing `opencode.json` keeps its keys and entries but is re-indented. Existing file permissions are kept.
+  - `targets/codex/install.sh --uninstall --yes` and `targets/antigravity/install.sh --uninstall --yes` run `opencode-disable` first when the `AGENTS.md` block names a runtime under `~/.agents/skills/`. If it fails, the installed runtime is kept. A custom `--config-dir` is not discovered.
   - Fails closed with `UNCLOSED_FENCE` when `AGENTS.md` has a code fence that is never closed.
 
 ### 5. Cursor (`targets/cursor/squirrel-mode.mdc`)

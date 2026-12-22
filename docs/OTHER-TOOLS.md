@@ -71,6 +71,30 @@ entries) into `~/.squirrel/checkpoints/codex-sessions-v1/<slug>/archive/` withou
 `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py session-archive --cwd "$PWD"` (dry-run by
 default; pass `--yes` to move).
 
+## Global behavior rules (`~/.squirrel/global-rules.md`)
+
+The file and its commands are described in the [README](../README.md#global-behavior-rules). What
+differs per tool is how the rules reach the model:
+
+- **Antigravity CLI:** the `SessionStart` hook injects them.
+- **Codex:** the optional session hook injects them. Without the hook, the `AGENTS.md` block asks Codex
+  to read the file, and nothing guarantees that it does.
+- **Cursor:** nothing loads them. The rules file says so and leaves reading to you.
+- **OpenCode:** squirrel-mode has no installer for it and ships no base rules or commands there. The
+  helper installed for Codex or Antigravity can register the rules file:
+
+```sh
+helper=~/.agents/skills/squirrel-checkpoint/squirrel.py
+python3 "$helper" opencode-enable          # dry run
+python3 "$helper" opencode-enable --yes    # apply
+python3 "$helper" opencode-disable --yes   # reverse
+```
+
+The directory is `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode` when that variable is unset;
+`--config-dir` chooses another. The command stops without writing when it finds an `opencode.jsonc`, a
+symlink, or a code fence left open in `AGENTS.md`. File permissions are kept, and disabling restores
+your `AGENTS.md` byte for byte.
+
 ## Which commands port, and why the other three cannot
 
 | Command | Claude Code | Codex | Cursor | Reason |
@@ -223,7 +247,7 @@ This touches:
   installer.
 - `~/.codex/.squirrel-install.lock` — a mutex directory, created immediately before any `AGENTS.md`
   read-then-write work begins and held for the rest of that run — released by the `EXIT` trap on
-  every exit path (including the four-skill loop that runs after `AGENTS.md`, a failure, or a caught
+  every exit path (including the skills loop that runs after `AGENTS.md`, a failure, or a caught
   signal), never the instant `AGENTS.md`'s own work ends (see "Concurrency" below). Created **only**
   during a real write (`--yes`); a dry run never creates it.
 
@@ -319,19 +343,27 @@ targets/cursor/install.sh --uninstall --yes    # actually remove
 ```
 
 Codex's uninstall removes exactly the delimited block from `AGENTS.md` — the rest of the file is left
-byte-for-byte as it was before squirrel-mode was ever installed — and removes the four skill files (and
+byte-for-byte as it was before squirrel-mode was ever installed — and removes the eight skill files
+and the bundled helper copies beside four of them (and
 their now-empty directories: each `~/.agents/skills/<name>`, then `~/.agents/skills`, then `~/.agents`
 itself, which install's own `mkdir -p` created). Each of those is a plain, non-recursive `rmdir` that
 is allowed to fail, and none of them runs unless that same run really did remove one of
 squirrel-mode's own skill files — so an `~/.agents` or `~/.agents/skills` you made yourself, and
 squirrel-mode never installed into, survives an uninstall, and one still holding anything else of
 yours is left exactly where it is. That skill-file cleanup happens even if `~/.codex` itself was
-removed since squirrel-mode was installed: the four files live under `~/.agents/skills/`, not under
+removed since squirrel-mode was installed: those files live under `~/.agents/skills/`, not under
 `~/.codex`, so they are still cleaned up rather than stranded. If the squirrel-mode block was the ONLY content `AGENTS.md` ever
 had, uninstall leaves the file in place, empty (0 bytes), rather than deleting it — install cannot tell
 "you had an empty `AGENTS.md` before we ever touched it" apart from "we ourselves created this file",
 and the safe default is to never delete a user-visible file under `$HOME` it is not certain it created;
 delete the empty file by hand if you don't want it.
+
+Codex's and Antigravity's uninstallers also run `opencode-disable` when OpenCode's `AGENTS.md` points at
+a helper they are about to remove. They look only in `$XDG_CONFIG_HOME/opencode` or
+`~/.config/opencode`: if you enabled OpenCode with `--config-dir`, run `opencode-disable` with the same
+directory before uninstalling. If the cleanup fails, for example because an `opencode.jsonc` now exists,
+the uninstall stops with the helper still in place and names the file to fix. The rules file itself
+stays in `~/.squirrel/`.
 
 Cursor's uninstall removes `squirrel-mode.mdc` **and** both `~/.cursor/skills/squirrel-*/SKILL.md`
 files, plus the directories install created for them — `~/.cursor/rules`, each
@@ -372,7 +404,7 @@ The same "refuses, changes nothing" guarantee also applies if the exact managed 
 **directory**, or any other non-regular file, instead of a symlink — both installers check every
 managed path for both of these conditions in one pass, before writing anything at all anywhere, for
 either install or uninstall, so a problem found at one path (say, a directory sitting where one of the
-four Codex skill files belongs) can never let an earlier path (say, `AGENTS.md`) already have been
+eight Codex skill files belongs) can never let an earlier path (say, `AGENTS.md`) already have been
 written by the time the installer reports it and stops.
 
 Uninstalling either one does **not** touch `~/.squirrel/` — your profile and checkpoints are

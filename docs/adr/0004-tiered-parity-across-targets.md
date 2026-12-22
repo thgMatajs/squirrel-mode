@@ -39,3 +39,7 @@ port table and §8 of the hoard spec both record that where a porter will find i
 ## Amendment (Antigravity CLI target)
 
 Antigravity CLI was added as a fourth target (`targets/antigravity/GEMINI.md`, `targets/antigravity/install.sh`, and `--format antigravity` / `--target antigravity` in `targets/codex/runtime/squirrel.py`), sharing `~/.agents/skills/` with Codex and using `~/.gemini/config/hooks.json` (`SessionStart`) for one-shot profile injection and session checkpoint continuity.
+
+## Amendment (global behavior rules)
+
+`~/.squirrel/global-rules.md` follows the same tiering: Claude Code and Antigravity CLI inject it at session start, Codex does so through its optional hook and otherwise carries a best-effort instruction, and Cursor only names the file. OpenCode can load that one file through `opencode-enable` in `targets/codex/runtime/squirrel.py`. It is not a fifth target: it gets no base rules, commands, or installer. The contract is in `docs/specs/2026-12-21-global-behavior-rules.md`.

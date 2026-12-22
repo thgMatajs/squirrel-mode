@@ -701,6 +701,29 @@ assert_json_eq "$out_fence" ".error_code" "UNCLOSED_FENCE" "opencode-enable repo
 assert_eq "same" "$(cmp -s "$test_root/fence-before" "$h_fence/.config/opencode/AGENTS.md" && echo same || echo diff)" "unclosed fence leaves AGENTS.md untouched"
 assert_file_absent "$h_fence/.config/opencode/opencode.json" "unclosed fence writes no opencode.json"
 
+# Uninstalling the runtime removes an OpenCode block that points at it
+for installer in codex antigravity; do
+  h_un="$test_root/home-un-$installer"
+  mkdir -p "$h_un/.codex" "$h_un/.gemini/config" "$h_un/.config/opencode"
+  printf '# Mine\n' >"$h_un/.config/opencode/AGENTS.md"
+  un_env() { HOME="$h_un" XDG_CONFIG_HOME="$h_un/.config" GEMINI_CONFIG_DIR="$h_un/.gemini/config" "$@"; }
+  un_env sh "$repo_root/targets/$installer/install.sh" --yes >/dev/null
+  un_env python3 "$h_un/.agents/skills/squirrel-checkpoint/squirrel.py" opencode-enable --yes >/dev/null
+  un_dry=$(un_env sh "$repo_root/targets/$installer/install.sh" --uninstall)
+  assert_contains "$un_dry" "Would remove the squirrel-mode global-rules integration from OpenCode" "$installer uninstall dry run announces the OpenCode cleanup"
+  assert_contains "$(cat "$h_un/.config/opencode/AGENTS.md")" "BEGIN SQUIRREL-GLOBAL-RULES" "$installer uninstall dry run leaves OpenCode untouched"
+  un_env sh "$repo_root/targets/$installer/install.sh" --uninstall --yes >/dev/null
+  assert_file_absent "$h_un/.agents/skills/squirrel-checkpoint/squirrel.py" "$installer uninstall removes the runtime"
+  assert_eq "# Mine" "$(cat "$h_un/.config/opencode/AGENTS.md")" "$installer uninstall removes the OpenCode block and keeps user text"
+  assert_file_absent "$h_un/.config/opencode/opencode.json" "$installer uninstall removes the opencode.json that opencode-enable created"
+
+  # A block naming a runtime this uninstall does not remove stays.
+  un_env sh "$repo_root/targets/$installer/install.sh" --yes >/dev/null
+  un_env python3 "$runtime" opencode-enable --yes >/dev/null
+  un_env sh "$repo_root/targets/$installer/install.sh" --uninstall --yes >/dev/null
+  assert_contains "$(cat "$h_un/.config/opencode/AGENTS.md")" "BEGIN SQUIRREL-GLOBAL-RULES" "$installer uninstall keeps an OpenCode block that names another runtime"
+done
+
 # UNSUPPORTED_JSONC fail-closed
 h_jsonc="$test_root/home-jsonc"
 mkdir -p "$h_jsonc/.config/opencode"

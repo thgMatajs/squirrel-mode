@@ -1174,6 +1174,8 @@ for f in $shipped_scripts; do
   if [ "$f" = targets/codex/install.sh ]; then
     # shellcheck disable=SC2016 # Match the literal installer source line.
     code_only=$(printf '%s\n' "$code_only" | grep -Fv '    python3 "$agents_skills_dir/squirrel-checkpoint/squirrel.py" hooks-disable || fail "Could not safely disable the Codex session hook; installed runtime was retained."' || true)
+    # shellcheck disable=SC1003,SC2016 # Same exception for its OpenCode cleanup, which runs the bundled helper.
+    code_only=$(printf '%s\n' "$code_only" | grep -Fv '    opencode_out=$(python3 "$repo_root/targets/codex/runtime/squirrel.py" opencode-disable --yes) \' || true)
   fi
   # Emitted discovery/documentation text lines naming the local global-rules CLI
   # (neither script invokes python3). Keep each exclusion exact to the literal line.
