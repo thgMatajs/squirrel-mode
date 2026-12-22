@@ -32,6 +32,10 @@ _Avoid_: config, settings, preferences, user config
 The guided interview that produces a profile: one multiple-choice question per message, always exactly seven of them — a fixed count, not a maximum. `/squirrel:init` numbers each one in the literal form `Question N of 7` and assembles all 11 profile fields at the end, unconditionally. The interview's shape obeys the base rules it is configuring.
 _Avoid_: onboarding, setup, wizard, init
 
+**Global behavior rule**:
+A permanent instruction about how the assistant works in every project, approved by the user and kept in `~/.squirrel/global-rules.md`. It loads at session start. A Profile calibrates response shape and a Memory is recalled only on request; a global behavior rule is neither.
+_Avoid_: global memory, global prompt, custom instruction
+
 ### What survives interruption
 
 **Checkpoint**:

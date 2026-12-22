@@ -154,8 +154,10 @@ and writes nothing.
   --yes         Perform the install (or, with --uninstall, the
                 uninstall) for real. Without this flag, nothing is
                 ever written.
-  --uninstall   Remove squirrel-mode's block from AGENTS.md and its
-                four skill files, instead of installing them.
+  --uninstall   Remove squirrel-mode's block from AGENTS.md, its eight
+                skill files and the bundled runtime, instead of
+                installing them. Also removes the OpenCode global-rules
+                integration when it points at that runtime.
   --help        Show this message and exit.
 
 The only files this script creates or modifies are under $HOME - which
@@ -1310,6 +1312,19 @@ done
 # new skill directory. It is bundled beside the repository installer,
 # then copied into ~/.agents so installed skills never depend on this
 # source checkout. Keep its full generated banner as the ownership key.
+#
+# opencode-enable may have written a block naming that installed copy;
+# leaving it would point OpenCode at a deleted script.
+opencode_agents="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
+if [ "$action" = "uninstall" ] && [ -f "$opencode_agents" ] \
+  && grep -Eq '\.agents/skills/squirrel-[a-z]+/squirrel\.py.? global-rules --help' "$opencode_agents" 2>/dev/null; then
+  echo "Would remove the squirrel-mode global-rules integration from OpenCode, because $opencode_agents points at the runtime being removed."
+  if [ "$do_write" = "yes" ]; then
+    opencode_out=$(python3 "$repo_root/targets/codex/runtime/squirrel.py" opencode-disable --yes) \
+      || fail "Could not safely remove the OpenCode integration; installed runtime was retained. Delete the SQUIRREL-GLOBAL-RULES block from $opencode_agents by hand and re-run. Details: $opencode_out"
+    echo "Removed the squirrel-mode global-rules integration from OpenCode."
+  fi
+fi
 if [ "$action" = "uninstall" ] && [ "$pair_checkpoint" != foreign ] && [ -f "$agents_skills_dir/squirrel-checkpoint/squirrel.py" ]; then
   echo "Would disable the squirrel-mode Codex session hook if enabled."
   if [ "$do_write" = "yes" ]; then

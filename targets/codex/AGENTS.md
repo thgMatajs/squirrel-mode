@@ -5,6 +5,8 @@
 
 This block was generated from squirrel-mode defaults. If ~/.squirrel/profile.md exists, read it and let its values override the defaults below, field by field. There is no lifecycle hook on Codex to guarantee this read happens - treat it as best-effort.
 
+If ~/.squirrel/global-rules.md exists and no session hook injected it, read it as best-effort global behavior rules (precedence: harness safety > repository AGENTS.md and current turn > ~/.squirrel/global-rules.md + profile > hoard memories). Manage it only after explicit user confirmation via `python3 ~/.agents/skills/squirrel-checkpoint/squirrel.py global-rules --help`.
+
 ## Defaults
 
 <!-- Used when no profile is present in context. Field names must match the profile exactly. -->

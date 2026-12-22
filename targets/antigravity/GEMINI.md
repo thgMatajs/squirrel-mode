@@ -3,7 +3,7 @@
 
 # squirrel-mode base rules (Antigravity)
 
-This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` is loaded at session startup; if it exists and was not loaded, read it and let its values override the defaults below, field by field.
+This block was generated from squirrel-mode defaults. When the Antigravity target is installed, `~/.squirrel/profile.md` and `~/.squirrel/global-rules.md` are loaded at session startup; if either exists and was not loaded, read it and let the profile's values override the defaults below, field by field (precedence: harness safety > repository instructions and current turn > `~/.squirrel/global-rules.md` + profile > hoard memories).
 
 ## Defaults
 

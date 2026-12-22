@@ -55,7 +55,8 @@ targets/codex/install.sh --yes    # actually install
 
 Adds a delimited block to `~/.codex/AGENTS.md` and eight skills under `~/.agents/skills/`. Dry-run
 by default, POSIX `sh`, never touches a project repository. `targets/codex/install.sh --uninstall`
-reverses it, on the same dry-run-by-default terms. Full detail, and what Codex loses
+reverses it, on the same dry-run-by-default terms, and also removes the
+[OpenCode integration](#global-behavior-rules) if it points at the removed runtime. Full detail, and what Codex loses
 compared to Claude Code, in [docs/OTHER-TOOLS.md](./docs/OTHER-TOOLS.md).
 
 ### Cursor
@@ -145,6 +146,55 @@ The hook asks the model to save concise progress through the helper, so executio
 
 Do not put credentials, financial records, or standing permissions in checkpoints. The hook does not read transcripts, and instructions request minimal summaries, but automatic redaction cannot be guaranteed. A crash or forced kill may lose work since the last successful save. CLI startup, normal work, resume, and the post-compaction hook were observed on macOS with `0.174.0-alpha.17` using isolated, explicitly trust-bypassed tests; desktop and interactive trust are not yet verified. Use the explicit skills when hooks are unavailable or untrusted. See [capability evidence](./docs/specs/codex-hook-capability-spike.md).
 
+## Global behavior rules
+
+`~/.squirrel/global-rules.md` holds a few permanent rules about how the assistant should work in
+every project, for example "Check the authoritative source before answering a factual question". The
+file is optional. It is separate from the other two kinds of personal data: `profile.md` calibrates
+response shape, and the hoard keeps memories that load only when you search for them.
+
+When rules conflict, this order applies: harness and safety constraints, then repository
+instructions and your current message, then global behavior rules together with the profile, then
+hoard memories.
+
+| Tool | How the rules load |
+| :-- | :-- |
+| Claude Code | `SessionStart` hook |
+| Antigravity CLI | `SessionStart` hook |
+| Codex | optional session hook; without it, an instruction in `AGENTS.md`, best-effort |
+| Cursor | not loaded; read or edit the file by hand |
+| OpenCode | `opencode-enable`, described below; no other squirrel-mode feature is installed there |
+
+Manage the file through the bundled Python helper. On Claude Code, use the command on the
+`Global rules CLI:` line that squirrel-mode adds at session start. With Codex or Antigravity
+installed, run:
+
+```sh
+helper=~/.agents/skills/squirrel-checkpoint/squirrel.py
+python3 "$helper" global-rules list
+python3 "$helper" global-rules add --id verify-facts --body "Check the source before answering."
+python3 "$helper" global-rules add --id verify-facts --body "Check the source before answering." \
+  --expected missing --yes
+```
+
+`add`, `edit`, and `remove` are dry runs until you pass `--yes`, which also needs `--expected` with the
+`revision` that `list` returned (`missing` when the file does not exist yet). `show` prints one rule
+and `lint` checks the file or a candidate. Every answer, errors included, is JSON.
+
+The file is limited to 10 rules, 2,048 bytes, and 40 lines, and each rule to 2 lines and 260 bytes.
+The helper refuses a change that goes over, and the hooks skip whole rules past the limit with a
+warning. It also refuses text that looks like a credential, but that check is not a complete secret
+scanner: an unquoted, letters-only password followed by more words passes.
+
+**OpenCode.** `python3 "$helper" opencode-enable` shows what would change, and `--yes` applies it: the
+rules file is added to `instructions` in `~/.config/opencode/opencode.json`, and a short marked block
+goes into the `AGENTS.md` beside it. `opencode-disable --yes` reverses both. It refuses to run when an
+`opencode.jsonc` exists, never changes `permissions`, and re-indents an `opencode.json` you already
+had. The configuration was checked on OpenCode 2.5.1; a live model turn was not.
+
+The full contract is in
+[docs/specs/2026-12-21-global-behavior-rules.md](./docs/specs/2026-12-21-global-behavior-rules.md).
+
 ## Why it's shaped this way
 
 10 of the 16 base rules trace to a specific research finding, verified against its own source and
@@ -173,9 +223,10 @@ docs/RESEARCH.md's "Corrections" section for what got cut when a citation didn't
 
 ## Privacy and what it writes
 
-No network calls. No telemetry. Every script squirrel-mode ships is plain POSIX `sh` or Markdown.
+No network calls. No telemetry. The only code squirrel-mode ships is plain POSIX `sh` and one Python
+helper that uses only the standard library; the rest is Markdown and JSON.
 
-The Claude Code plugin's runtime writes to exactly one place — `~/.squirrel/` — and, inside it, to
+The Claude Code plugin's hooks and commands write to exactly one place — `~/.squirrel/` — and, inside it, to
 exactly six kinds of file:
 
 - `profile.md` — your calibration, written by `/squirrel:init` and edited by `/squirrel:tune`.
@@ -203,6 +254,10 @@ exactly six kinds of file:
   `/squirrel:stash` says which in its one-line confirmation. These are the only files squirrel-mode
   writes that are meant to outlive the project they were written in.
 
+The [global rules helper](#global-behavior-rules) writes two more files there, only when it is run with
+`--yes`: `global-rules.md` and its empty lock, `.global-rules.lock`. No hook auto-approves either one, so
+a change to your permanent rules goes through the normal permission flow.
+
 Installs from before this location moved have their data at an older path instead — see the note at
 the end of this section; squirrel-mode detects that and tells you, once per session, rather than
 moving it for you.
@@ -213,7 +268,9 @@ search command, the session off-token — and a line of yours that COULD otherwi
 way one of those does gets `[profile] ` put in front of it before the model sees it, so it cannot be
 read as squirrel-mode's own ([ADR-0008](./docs/adr/0008-hoard-auto-allow.md)). Nothing is deleted
 and nothing is reworded: the marker exists only in the injected copy, and the file on disk stays
-byte for byte what `/squirrel:init` and `/squirrel:tune` wrote.
+byte for byte what `/squirrel:init` and `/squirrel:tune` wrote. `global-rules.md` is quoted the same way,
+with `[global-rule] ` as its marker, and a rule holding a control character or a Unicode line break is
+skipped with a warning.
 
 **It also deletes, on its own, at session start.** The prunes all run in `scripts/load-profile.sh`,
 and only there — never on an ordinary message:
@@ -274,7 +331,7 @@ Nothing else in `~/.squirrel/` is ever deleted by squirrel-mode, and `profile.md
 
 The Codex and Cursor installers are a separate, one-time step: they write to the per-target
 directories already listed above (`~/.codex/AGENTS.md`, `~/.agents/skills/`, `~/.cursor/rules/`,
-`~/.cursor/skills/`).
+`~/.cursor/skills/`). `opencode-enable --yes` writes to OpenCode's own configuration directory.
 Nothing, on any target, is ever written inside a project repository.
 
 `/plugin uninstall squirrel@squirrel-mode` removes the Claude Code plugin.

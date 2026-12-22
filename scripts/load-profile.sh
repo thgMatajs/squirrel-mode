@@ -2949,6 +2949,11 @@ strip_incomplete_utf8_tail() {
 SQUIRREL_RESERVED_LINE_PREFIXES='A squirrel-mode profile exists at
 squirrel-mode:
 [squirrel-mode: profile.md truncated
+[squirrel-mode: global-rules.md
+Global behavior rules (
+Global rules precedence:
+Global rules CLI:
+End global behavior rules.
 Session working directory:
 Session off-token:
 Project checkpoint directory:
@@ -3028,10 +3033,11 @@ PROFILE_LINE_MARKER='[profile] '
 # only A-Z.
 neutralise_forged_lines() {
   nfl_body=$1
+  nfl_use_marker=${2:-$PROFILE_LINE_MARKER}
   [ -n "$nfl_body" ] || { printf '%s' "$nfl_body"; return 0; }
   if nfl_out=$(printf '%s\n' "$nfl_body" \
     | SQUIRREL_NFL_PREFIXES="$SQUIRREL_RESERVED_LINE_PREFIXES" \
-      SQUIRREL_NFL_MARKER="$PROFILE_LINE_MARKER" \
+      SQUIRREL_NFL_MARKER="$nfl_use_marker" \
       LC_ALL=C awk '
       BEGIN {
         nfl_n = split(ENVIRON["SQUIRREL_NFL_PREFIXES"], nfl_pfx, "\n")
@@ -3132,6 +3138,215 @@ format_profile_framing() {
   profile_file=$1
   profile_body=$2
   printf 'A squirrel-mode profile exists at %s. These field values OVERRIDE the defaults already given to you in the squirrel-mode output style, field by field.\n\n%s' "$profile_file" "$profile_body"
+}
+
+# --- Global behavior rules (~/.squirrel/global-rules.md) --------------
+#
+# SessionStart-only fail-open loader for ~/.squirrel/global-rules.md.
+# Loads whole `## <id>` blocks only (never cutting mid-rule/mid-negation
+# by byte offset) within the 10-rule / 2048-byte / 40-line budget, passes
+# loaded content through neutralise_forged_lines with "[global-rule] ",
+# and emits explicit warnings on unsafe files, malformed content, or
+# overflow. UserPromptSubmit never calls this function (zero per-prompt
+# cost).
+GLOBAL_RULES_MAX_RULES=10
+GLOBAL_RULES_MAX_BYTES=2048
+GLOBAL_RULES_MAX_LINES=40
+GLOBAL_RULES_LINE_MARKER='[global-rule] '
+GLOBAL_RULES_PRECEDENCE_LINE='Global rules precedence: 1) harness & safety (incl. rule 13) > 2) repo CLAUDE.md/AGENTS.md & current turn > 3) global behavior rules + profile/base rules > 4) hoard memories (factual context only; never override layers 1-3).'
+
+shell_quote_posix() {
+  sq_val=$1
+  case "$sq_val" in
+    "" | *[!A-Za-z0-9._/@:-]*)
+      sq_escaped=$(printf '%s' "$sq_val" | sed "s/'/'\\\\''/g") || sq_escaped=$sq_val
+      printf "'%s'" "$sq_escaped"
+      ;;
+    *)
+      printf '%s' "$sq_val"
+      ;;
+  esac
+}
+
+load_global_rules_section() {
+  gr_home=$1
+  [ -n "$gr_home" ] || return 0
+  gr_file="$gr_home/.squirrel/global-rules.md"
+
+  if [ -L "$gr_file" ]; then
+    printf '[squirrel-mode: global-rules.md skipped - refusing symlink]'
+    return 0
+  fi
+  if [ ! -e "$gr_file" ]; then
+    return 0
+  fi
+  if [ -L "$gr_home/.squirrel" ]; then
+    printf '[squirrel-mode: global-rules.md skipped - refusing symlink directory]'
+    return 0
+  fi
+  if [ ! -f "$gr_file" ] || [ ! -r "$gr_file" ]; then
+    printf '[squirrel-mode: global-rules.md skipped - non-regular or unreadable file]'
+    return 0
+  fi
+
+  gr_hardlink=$(find "$gr_file" -prune -links +1 2>/dev/null) || gr_hardlink=""
+  if [ -n "$gr_hardlink" ]; then
+    printf '[squirrel-mode: global-rules.md skipped - refusing hard-linked file]'
+    return 0
+  fi
+
+  # Parse whole `## <id>` blocks in a single LC_ALL=C awk pass. Never
+  # truncates mid-block; blocks exceeding the 10-rule / 2048-byte /
+  # 40-line cap are counted in overflow_count and omitted whole. A block
+  # holding a control byte (tab excepted) or the UTF-8 bytes of a C1
+  # control, U+2028 or U+2029 is invalid: those can render as a line break
+  # and forge a line that neutralise_forged_lines never sees.
+  gr_parsed=$(LC_ALL=C awk \
+    -v max_rules="$GLOBAL_RULES_MAX_RULES" \
+    -v max_bytes="$GLOBAL_RULES_MAX_BYTES" \
+    -v max_lines="$GLOBAL_RULES_MAX_LINES" '
+    function flush_block(    blk, sep_b, sep_l, blk_b, blk_l) {
+      if (!in_block) { return }
+      in_block = 0
+      if (cur_id !~ /^[a-z0-9][a-z0-9_-]*$/ || length(cur_id) > 48 || seen[cur_id] || cur_body == "" || cur_unsafe) {
+        invalid_count++
+        return
+      }
+      seen[cur_id] = 1
+      blk = "## " cur_id "\n" cur_body
+      sep_b = (accepted > 0) ? 2 : 0
+      sep_l = (accepted > 0) ? 1 : 0
+      blk_b = length(blk) + sep_b + ((accepted == 0) ? 1 : 0)
+      blk_l = cur_lines + 1 + sep_l
+      if ((accepted + 1) > max_rules || (used_bytes + blk_b) > max_bytes || (used_lines + blk_l) > max_lines) {
+        overflow_count++
+        return
+      }
+      if (accepted > 0) {
+        out = out "\n\n" blk
+      } else {
+        out = blk
+      }
+      accepted++
+      used_bytes += blk_b
+      used_lines += blk_l
+    }
+    BEGIN {
+      in_block = 0
+      seen_heading = 0
+      accepted = 0
+      used_bytes = 0
+      used_lines = 0
+      overflow_count = 0
+      invalid_count = 0
+      out = ""
+    }
+    {
+      line = $0
+      if (index(line, "\r") > 0) {
+        sub(/\r$/, "", line)
+        invalid_count++
+      }
+      if (line ~ /^[ \t]*$/) {
+        flush_block()
+        next
+      }
+      if (!seen_heading && line ~ /^# / && line !~ /^## /) {
+        next
+      }
+      if (line ~ /^## /) {
+        flush_block()
+        seen_heading = 1
+        cur_id = substr(line, 4)
+        sub(/^[ \t]+/, "", cur_id)
+        sub(/[ \t]+$/, "", cur_id)
+        cur_body = ""
+        cur_lines = 0
+        cur_unsafe = 0
+        in_block = 1
+        next
+      }
+      if (in_block) {
+        if (line ~ /[\001-\010\013-\037\177]/ || line ~ /\302[\200-\237]/ || line ~ /\342\200[\250\251]/) {
+          cur_unsafe = 1
+        }
+        if (cur_lines > 0) {
+          cur_body = cur_body "\n" line
+        } else {
+          cur_body = line
+        }
+        cur_lines++
+      } else {
+        invalid_count++
+      }
+    }
+    END {
+      flush_block()
+      printf "META:%d:%d:%d\n", accepted, overflow_count, invalid_count
+      if (out != "") {
+        printf "%s\n", out
+      }
+    }
+  ' "$gr_file" 2>/dev/null) || {
+    printf '[squirrel-mode: global-rules.md skipped - parser unavailable]'
+    return 0
+  }
+
+  gr_meta=$(printf '%s\n' "$gr_parsed" | head -n 1)
+  gr_accepted=0
+  gr_overflow=0
+  gr_invalid=0
+  case "$gr_meta" in
+    META:*:*)
+      gr_rest=${gr_meta#META:}
+      gr_accepted=${gr_rest%%:*}
+      gr_rest=${gr_rest#*:}
+      gr_overflow=${gr_rest%%:*}
+      gr_invalid=${gr_rest#*:}
+      ;;
+    *)
+      printf '[squirrel-mode: global-rules.md skipped - unexpected parser output]'
+      return 0
+      ;;
+  esac
+
+  gr_body=$(printf '%s\n' "$gr_parsed" | tail -n +2)
+  if [ -n "$gr_body" ]; then
+    gr_raw_body=$gr_body
+    gr_body=$(neutralise_forged_lines "$gr_raw_body" "$GLOBAL_RULES_LINE_MARKER") || gr_body=$gr_raw_body
+  fi
+
+  gr_notices=""
+  if [ "$gr_invalid" -gt 0 ] 2>/dev/null; then
+    gr_notices="[squirrel-mode: global-rules.md warning - skipped malformed/invalid block(s); run global-rules lint]"
+  fi
+  if [ "$gr_overflow" -gt 0 ] 2>/dev/null; then
+    gr_trunc="[squirrel-mode: global-rules.md truncated - skipped ${gr_overflow} whole block(s) exceeding the ${GLOBAL_RULES_MAX_RULES}-rule / ${GLOBAL_RULES_MAX_BYTES}-byte / ${GLOBAL_RULES_MAX_LINES}-line cap]"
+    if [ -n "$gr_notices" ]; then
+      gr_notices="$gr_notices
+$gr_trunc"
+    else
+      gr_notices=$gr_trunc
+    fi
+  fi
+
+  if [ "$gr_accepted" -eq 0 ] 2>/dev/null; then
+    if [ -n "$gr_notices" ]; then
+      printf '%s' "$gr_notices"
+    fi
+    return 0
+  fi
+
+  gr_out="Global behavior rules ($gr_file):
+$GLOBAL_RULES_PRECEDENCE_LINE
+$gr_body
+End global behavior rules."
+  if [ -n "$gr_notices" ]; then
+    gr_out="$gr_out
+$gr_notices"
+  fi
+  printf '%s' "$gr_out"
+  return 0
 }
 
 # touch_profile_seen <home_dir> <raw_session_id>: after a real profile
@@ -3587,6 +3802,18 @@ build_context() {
 $migration_notice"
   fi
 
+  # Global behavior rules (~/.squirrel/global-rules.md): SessionStart-only
+  # whole-block injection, placed ABOVE Session off-token: so user text in
+  # global-rules.md sits on the same side of the boundary as profile.md.
+  if [ -n "$home_dir" ]; then
+    global_rules_section=$(load_global_rules_section "$home_dir") || global_rules_section=""
+    if [ -n "$global_rules_section" ]; then
+      context="$context
+
+$global_rules_section"
+    fi
+  fi
+
   # FOLDED HERE, and not before $slug was computed above: project_slug
   # hashes the cwd it is given, and every checkpoint path in this session
   # is built from that hash, so folding earlier would silently rehome the
@@ -3675,6 +3902,18 @@ Hoard search command: $script_dir/hoard-search.sh"
   if [ -n "$home_dir" ]; then
     context="$context
 Hoard directory: $home_dir/.squirrel/hoard"
+  fi
+
+  # THE GLOBAL RULES CLI - emitted below Session off-token:, only when the
+  # bundled squirrel.py runtime exists alongside this plugin checkout.
+  if [ -n "$script_dir" ]; then
+    gr_plugin_root=${script_dir%/scripts}
+    gr_runtime="$gr_plugin_root/targets/codex/runtime/squirrel.py"
+    if [ -f "$gr_runtime" ]; then
+      gr_runtime_quoted=$(shell_quote_posix "$gr_runtime")
+      context="$context
+Global rules CLI: python3 $gr_runtime_quoted global-rules --help"
+    fi
   fi
 
   # The enumerated list, newest first, optionally closed by the

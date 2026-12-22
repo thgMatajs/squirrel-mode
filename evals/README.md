@@ -50,6 +50,19 @@ Separately, rule 8's mid-task recap fired in **1 of 10** runs with `progress_rec
 of `yes`. That is a live defect with no fix yet, and the reason `run.sh` takes a repetition count:
 one run of a stateful field proves nothing.
 
+## global-rules
+
+Measures whether an approved behavioral rule in `~/.squirrel/global-rules.md` changes factual
+grounding (available source, absent source, and fact-vs-inference separation) using binary
+`PASS`/`FAIL` rubrics plus a `NOT-MEASURABLE` gate when the target rule is absent.
+
+```sh
+python3 evals/global-rules/mutation-check.py               # offline FP/FN proof
+sh evals/global-rules/run.sh B /tmp/eval-gr                # control: no global-rules.md
+sh evals/global-rules/run.sh C /tmp/eval-gr                # treatment: rules-fixture.md active
+python3 evals/global-rules/grade.py /tmp/eval-gr --rules evals/global-rules/rules-fixture.md B C
+```
+
 ## When `claude plugin eval` opens up
 
 The CLI ships a built-in eval runner (`claude plugin eval`) that reads `evals/**/case.yaml` and
